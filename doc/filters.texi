@@ -30002,6 +30002,100 @@ VideoToolbox filter depends on VideoToolbox framework, and is auto detected
 when building ffmpeg for an Apple platform such as macOS. Add
 @code{--enable-videotoolbox} to configure if autodetect is disabled.
 
+@section bwdif_videotoolbox
+
+Deinterlace the input video using the @ref{bwdif} algorithm, implemented as a
+Metal compute kernel, so that it can work as part of a GPU accelerated
+pipeline with VideoToolbox decoding and encoding. The output is identical to
+the CPU @ref{bwdif} filter.
+
+The kernel accepts planar formats with up to two components per plane and up
+to 10 bits per sample, such as @code{nv12} and @code{p010}. Deeper formats
+are refused. Each plane, including subsampled chroma, must be at least 3
+pixels wide and 4 rows high.
+
+The output pixel buffers take their color range from the input VideoToolbox
+frames context, or from the filter link when the frames context leaves it
+unspecified. When supplying full-range pixel buffers, such as @code{420f}
+NV12, either set @code{color_range} of the input frames context to
+@code{AVCOL_RANGE_JPEG}, or leave it unspecified and set @code{range=pc} on
+@code{buffersrc}. Otherwise the output uses the limited-range format.
+
+The filter maps each plane into a Metal texture through Core Video. When
+allocating input pixel buffers yourself, set
+@code{kCVPixelBufferMetalCompatibilityKey} to @code{kCFBooleanTrue} in the
+pixel buffer attributes.
+
+With autodetection disabled, configure FFmpeg with both
+@code{--enable-videotoolbox} and @code{--enable-metal}. For iOS or tvOS, set
+@code{--metalcc} and @code{--metallib} to use the target platform's SDK, since
+both default to the macOS SDK.
+
+It accepts the following parameters:
+
+@table @option
+@item mode
+The interlacing mode to adopt. It accepts one of the following values:
+
+@table @option
+@item 0, send_frame
+Output one frame for each frame.
+@item 1, send_field
+Output one frame for each field.
+@end table
+
+The default value is @code{send_field}.
+
+@item parity
+The picture field parity assumed for the input interlaced video. It accepts one
+of the following values:
+
+@table @option
+@item 0, tff
+Assume the top field is first.
+@item 1, bff
+Assume the bottom field is first.
+@item -1, auto
+Enable automatic detection of field parity.
+@end table
+
+The default value is @code{auto}.
+If the interlacing is unknown or the decoder does not export this information,
+top field first will be assumed.
+
+@item deint
+Specify which frames to deinterlace. Accepts one of the following
+values:
+
+@table @option
+@item 0, all
+Deinterlace all frames.
+@item 1, interlaced
+Only deinterlace frames marked as interlaced.
+@end table
+
+The default value is @code{all}.
+@end table
+
+Any frame passed through unprocessed, for example with @code{deint=interlaced}
+or when the timeline option @option{enable} disables the filter, keeps the
+hardware frames context of the input. A following @ref{hwdownload} rejects it
+because it expects the filter's output frames context.
+
+@subsection Example
+
+@itemize
+@item
+Decode with VideoToolbox, deinterlace at field rate and encode with
+VideoToolbox:
+@example
+ffmpeg -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld \
+        -i interlaced.ts \
+        -vf bwdif_videotoolbox=mode=send_field:deint=interlaced \
+        -c:v hevc_videotoolbox -b:v 8M out.mp4
+@end example
+@end itemize
+
 @section scale_vt
 
 Scale and convert the color parameters using VTPixelTransferSession.

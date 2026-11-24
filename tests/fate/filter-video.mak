@@ -1208,6 +1208,35 @@ $(FATE_SCALE_CUDA-yes): $(FFMPEG)
 
 fate-filter-scale_cuda: $(FATE_SCALE_CUDA-yes)
 
+# bwdif_videotoolbox tests. They need a Metal device, so like scale_cuda they
+# only run as part of fate-hw or when requested directly. The source is drawn in
+# the planar format CPU bwdif works in and the output goes back to it, so the
+# reference CRCs are also those of bwdif on the same input. (For p010,
+# converting back to planar 10-bit keeps the six unused bits out of the CRC.)
+# The streams end on their own, so the first and last fields are covered too.
+BWDIF_VT_FILTERS = BWDIF_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE TESTSRC2 SETFIELD
+
+bwdif_vt = format=$(4),scale,format=$(1),setfield=$(2),hwupload,bwdif_videotoolbox=$(3),hwdownload,format=$(1),scale,format=$(4)
+
+FATE_BWDIF_VT := $(addprefix fate-filter-bwdif_videotoolbox-, nv12-field-tff nv12-frame-bff \
+    $(if $(HAVE_KCVPIXELFORMATTYPE_420YPCBCR10BIPLANARVIDEORANGE),p010-field-bff p010-frame-tff))
+
+FATE_BWDIF_VT-$(call ALLYES, $(BWDIF_VT_FILTERS:%=%_FILTER) FFMPEG \
+                             RAWVIDEO_ENCODER FRAMECRC_MUXER PIPE_PROTOCOL) := $(FATE_BWDIF_VT)
+
+$(FATE_BWDIF_VT-yes): CMD = framecrc -init_hw_device videotoolbox=vt -filter_hw_device vt -lavfi "testsrc2=s=160x120:r=25:d=0.4,$(LAVFI)"
+
+fate-filter-bwdif_videotoolbox-nv12-field-tff: LAVFI = $(call bwdif_vt,nv12,tff,send_field,yuv420p)
+fate-filter-bwdif_videotoolbox-nv12-frame-bff: LAVFI = $(call bwdif_vt,nv12,bff,send_frame,yuv420p)
+fate-filter-bwdif_videotoolbox-p010-field-bff: LAVFI = $(call bwdif_vt,p010,bff,send_field,yuv420p10)
+fate-filter-bwdif_videotoolbox-p010-frame-tff: LAVFI = $(call bwdif_vt,p010,tff,send_frame,yuv420p10)
+
+FATE_HW-yes += $(FATE_BWDIF_VT-yes)
+
+$(FATE_BWDIF_VT-yes): $(FFMPEG)
+
+fate-filter-bwdif_videotoolbox: $(FATE_BWDIF_VT-yes)
+
 fate-vfilter: $(FATE_FILTER-yes) $(FATE_FILTER_SAMPLES-yes) $(FATE_FILTER_VSYNTH-yes) $(FATE_LIBAVFILTER-yes)
 
 fate-filter: fate-afilter fate-vfilter $(FATE_METADATA_FILTER-yes) $(FATE_FILTER_FFPROBE-yes)
