@@ -1237,6 +1237,36 @@ $(FATE_BWDIF_VT-yes): $(FFMPEG)
 
 fate-filter-bwdif_videotoolbox: $(FATE_BWDIF_VT-yes)
 
+# deband_videotoolbox tests, gated like the bwdif_videotoolbox ones. The source
+# is drawn in the planar format CPU deband works in and the output goes back to
+# it, so the reference CRCs are also those of deband on the same input. Every
+# test uses a fixed distance and direction (negative range and direction): the
+# random offsets come from frand(), whose result changes with libm and with
+# floating-point contraction, so CRCs of the random table would hold for one
+# platform only. The fixed offsets sit far from integer values. nv12-range-saturated
+# reaches past every plane edge, which the filter's 16-bit offsets saturate.
+DEBAND_VT_FILTERS = DEBAND_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE TESTSRC2
+
+deband_vt = format=$(3),scale,format=$(1),hwupload,deband_videotoolbox=$(2),hwdownload,format=$(1),scale,format=$(3)
+
+FATE_DEBAND_VT := $(addprefix fate-filter-deband_videotoolbox-, nv12-fixed p010-fixed nv24-coupling-fixed nv12-noblur-fixed nv12-range-saturated)
+
+FATE_DEBAND_VT-$(call FILTERFRAMECRC, $(DEBAND_VT_FILTERS), FFMPEG) := $(FATE_DEBAND_VT)
+
+$(FATE_DEBAND_VT-yes): CMD = framecrc -init_hw_device videotoolbox=vt -filter_hw_device vt -lavfi "testsrc2=s=160x120:r=25:d=0.4,$(LAVFI)"
+
+fate-filter-deband_videotoolbox-nv12-fixed:           LAVFI = $(call deband_vt,nv12,range=-6:direction=-2.5:1thr=0.04:2thr=0.04:3thr=0.04,yuv420p)
+fate-filter-deband_videotoolbox-p010-fixed:           LAVFI = $(call deband_vt,p010,range=-5:direction=-0.7:1thr=0.04:2thr=0.04:3thr=0.04,yuv420p10)
+fate-filter-deband_videotoolbox-nv24-coupling-fixed:  LAVFI = $(call deband_vt,nv24,coupling=1:range=-9:direction=-4:1thr=0.05:2thr=0.05:3thr=0.05,yuv444p)
+fate-filter-deband_videotoolbox-nv12-noblur-fixed:    LAVFI = $(call deband_vt,nv12,blur=0:range=-6:direction=-1:1thr=0.08:2thr=0.08:3thr=0.08,yuv420p)
+fate-filter-deband_videotoolbox-nv12-range-saturated: LAVFI = $(call deband_vt,nv12,range=-100000:direction=-0.5:1thr=0.1:2thr=0.1:3thr=0.1,yuv420p)
+
+FATE_HW-yes += $(FATE_DEBAND_VT-yes)
+
+$(FATE_DEBAND_VT-yes): $(FFMPEG)
+
+fate-filter-deband_videotoolbox: $(FATE_DEBAND_VT-yes)
+
 fate-vfilter: $(FATE_FILTER-yes) $(FATE_FILTER_SAMPLES-yes) $(FATE_FILTER_VSYNTH-yes) $(FATE_LIBAVFILTER-yes)
 
 fate-filter: fate-afilter fate-vfilter $(FATE_METADATA_FILTER-yes) $(FATE_FILTER_FFPROBE-yes)

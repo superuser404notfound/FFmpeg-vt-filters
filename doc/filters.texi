@@ -30096,6 +30096,37 @@ ffmpeg -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld \
 @end example
 @end itemize
 
+@section deband_videotoolbox
+
+Remove banding, as the @code{deband} filter does, with Metal compute kernels on
+VideoToolbox frames. The options, their defaults and the output are those of
+@code{deband} on the matching software format (for example @code{yuv420p} for
+@code{nv12}, @code{yuv420p10le} for @code{p010}). The random offsets are made
+on the CPU with @code{deband}'s own code, so both filters use the same ones.
+
+Inputs may be @code{nv12}, @code{yuv420p}, @code{p010}, @code{nv16},
+@code{p210}, @code{p216}, @code{nv24}, @code{p410} or @code{p416}. The output
+has the input's format. @option{coupling} needs a 4:4:4 format (@code{nv24},
+@code{p410}, @code{p416}).
+
+The filter accepts the options of @code{deband}: @option{1thr}, @option{2thr},
+@option{3thr}, @option{4thr}, @option{range}, @option{direction},
+@option{blur} and @option{coupling}, with the same short names. For a
+two-plane format, @option{2thr} applies to Cb and @option{3thr} to Cr.
+The timeline option @option{enable} is not supported.
+
+@subsection Examples
+@itemize
+@item
+Deband 8-bit frames on the GPU with the defaults of @code{deband}:
+@example
+format=nv12,hwupload,deband_videotoolbox
+@end example
+@end itemize
+
+@subsection Commands
+This filter supports the same @ref{commands} as @code{deband}.
+
 @section scale_vt
 
 Scale and convert the color parameters using VTPixelTransferSession.
