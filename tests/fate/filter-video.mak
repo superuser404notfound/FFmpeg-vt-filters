@@ -1296,6 +1296,36 @@ FATE_HW-yes += $(FATE_DEBANDITER_VT-yes)
 $(FATE_DEBANDITER_VT-yes): $(FFMPEG)
 
 fate-filter-debanditer_videotoolbox: $(FATE_DEBANDITER_VT-yes)
+# deblock_videotoolbox tests, gated like the bwdif_videotoolbox ones. The source
+# is made blocky (8x8 luma blocks) in the planar format CPU deblock works in,
+# and the output goes back to that format, so the reference CRCs are also those
+# of deblock on the same input. strong4 runs the wavefront schedule, the other
+# three the parallel one. nv12-commands changes the options at run time (weak,
+# then block 6, then a wider alpha); its reference is deblock with the same
+# commands.
+DEBLOCK_VT_FILTERS = DEBLOCK_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE SENDCMD TESTSRC2
+
+deblock_vt = format=$(3),scale=20:15:flags=area,scale=160:120:flags=neighbor,format=$(1),hwupload,deblock_videotoolbox=$(2),hwdownload,format=$(1),scale,format=$(3)
+deblock_vt_cmd = format=$(2),scale=20:15:flags=area,scale=160:120:flags=neighbor,format=$(1),hwupload,sendcmd=f=$(TARGET_PATH)/tests/data/filtergraphs/deblock_videotoolbox-commands,deblock_videotoolbox,hwdownload,format=$(1),scale,format=$(2)
+
+FATE_DEBLOCK_VT := $(addprefix fate-filter-deblock_videotoolbox-, nv12-strong8 nv12-weak4 p010-strong4 p010-weak8 nv12-commands)
+
+FATE_DEBLOCK_VT-$(call FILTERFRAMECRC, $(DEBLOCK_VT_FILTERS), FFMPEG) := $(FATE_DEBLOCK_VT)
+
+$(FATE_DEBLOCK_VT-yes): CMD = framecrc -init_hw_device videotoolbox=vt -filter_hw_device vt -lavfi "testsrc2=s=160x120:r=25:d=0.4,$(LAVFI)"
+
+fate-filter-deblock_videotoolbox-nv12-strong8: LAVFI = $(call deblock_vt,nv12,filter=strong:block=8,yuv420p)
+fate-filter-deblock_videotoolbox-nv12-weak4:   LAVFI = $(call deblock_vt,nv12,filter=weak:block=4,yuv420p)
+fate-filter-deblock_videotoolbox-p010-strong4: LAVFI = $(call deblock_vt,p010,filter=strong:block=4:alpha=0.12:beta=0.07:gamma=0.06:delta=0.05,yuv420p10)
+fate-filter-deblock_videotoolbox-p010-weak8:   LAVFI = $(call deblock_vt,p010,filter=weak:block=8,yuv420p10)
+fate-filter-deblock_videotoolbox-nv12-commands: tests/data/filtergraphs/deblock_videotoolbox-commands
+fate-filter-deblock_videotoolbox-nv12-commands: LAVFI = $(call deblock_vt_cmd,nv12,yuv420p)
+
+FATE_HW-yes += $(FATE_DEBLOCK_VT-yes)
+
+$(FATE_DEBLOCK_VT-yes): $(FFMPEG)
+
+fate-filter-deblock_videotoolbox: $(FATE_DEBLOCK_VT-yes)
 
 fate-vfilter: $(FATE_FILTER-yes) $(FATE_FILTER_SAMPLES-yes) $(FATE_FILTER_VSYNTH-yes) $(FATE_LIBAVFILTER-yes)
 

@@ -249,6 +249,7 @@ extern const FFFilter ff_vf_deband;
 extern const FFFilter ff_vf_deband_videotoolbox;
 extern const FFFilter ff_vf_debanditer_videotoolbox;
 extern const FFFilter ff_vf_deblock;
+extern const FFFilter ff_vf_deblock_videotoolbox;
 extern const FFFilter ff_vf_decimate;
 extern const FFFilter ff_vf_deconvolve;
 extern const FFFilter ff_vf_dedot;

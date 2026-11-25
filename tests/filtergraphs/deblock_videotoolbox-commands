@@ -1,0 +1,3 @@
+0.08 deblock_videotoolbox filter weak;
+0.16 deblock_videotoolbox block 6;
+0.24 deblock_videotoolbox alpha 0.3;

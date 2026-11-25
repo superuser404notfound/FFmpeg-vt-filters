@@ -281,6 +281,9 @@ OBJS-$(CONFIG_DEBANDITER_VIDEOTOOLBOX_FILTER) += vf_debanditer_videotoolbox.o \
                                                  metal/vf_debanditer_videotoolbox.metallib.o \
                                                  metal/utils.o
 OBJS-$(CONFIG_DEBLOCK_FILTER)                += vf_deblock.o
+OBJS-$(CONFIG_DEBLOCK_VIDEOTOOLBOX_FILTER)   += vf_deblock_videotoolbox.o \
+                                                metal/vf_deblock_videotoolbox.metallib.o \
+                                                metal/utils.o
 OBJS-$(CONFIG_DECIMATE_FILTER)               += vf_decimate.o
 OBJS-$(CONFIG_DERAIN_FILTER)                 += vf_derain.o
 OBJS-$(CONFIG_DECONVOLVE_FILTER)             += vf_convolve.o framesync.o

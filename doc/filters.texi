@@ -11494,6 +11494,7 @@ The default is disabled.
 
 This filter supports the all above options as @ref{commands}.
 
+@anchor{deblock}
 @section deblock
 
 Remove blocking artifacts from input video.
@@ -30129,6 +30130,17 @@ output differs.
 Each sample is compared with the mean of four samples taken at a random angle
 and distance around it, and replaced by that mean when the two are close. The
 pattern changes every frame unless @option{temporal} is off.
+@section deblock_videotoolbox
+
+Remove blocking artifacts, as the @ref{deblock} filter does, with Metal compute
+kernels on VideoToolbox frames. The output is identical to that of
+@code{deblock} on the matching software format (for example @code{yuv420p} for
+@code{nv12}, @code{yuv420p10le} for @code{p010}).
+
+Inputs may be any planar VideoToolbox YUV format with at most two samples per
+texel and samples of up to 16 bits (@code{nv12}, @code{p010}, @code{yuv420p},
+@code{nv16}, @code{p210}, @code{nv24}, @code{p410}, @code{p216},
+@code{p416}). The output has the input's format.
 
 The filter accepts the following options:
 @table @option
@@ -30174,6 +30186,56 @@ dispatch per plane.
 take -1, which means the preset's value; other negative values are refused. The
 filter has no runtime commands: the options are fixed when the filter is
 initialized.
+Settings to start from. Options set explicitly override them.
+@table @samp
+@item default
+The defaults of @code{deblock}: strong filter, block 8, alpha 0.098, beta,
+gamma and delta 0.05, all planes.
+@item weak4
+@code{filter=weak:block=4}.
+@item strong4
+@code{filter=strong:block=4:alpha=0.12:beta=0.07:gamma=0.06:delta=0.05}.
+@item strong4_luma
+As @samp{strong4}, first plane only (@code{planes=1}).
+@item strong4_chroma
+As @samp{strong4}, second and third planes only (@code{planes=6}).
+@end table
+These are the settings the @code{deblock} examples use. Default is
+@samp{default}.
+
+@item filter
+@item block
+@item alpha
+@item beta
+@item gamma
+@item delta
+@item planes
+As for @code{deblock}. For a two-plane format, @option{planes} still counts
+Cb as plane 1 and Cr as plane 2.
+
+@item algo
+How the work is scheduled on the GPU. Both schedules give the same output.
+@table @samp
+@item auto
+@samp{parallel} where it applies, otherwise @samp{wavefront}. Default.
+@item parallel
+One SIMD group per vertical edge. Applies to the weak filter at any block size
+and to the strong filter from block 6.
+@item wavefront
+@code{deblock}'s own order, one threadgroup per plane component. Needed by the
+strong filter at block 4 and 5, where neighboring edges share samples. 5 to 7
+times slower than @samp{parallel} with the same settings, on an M1 Max.
+@end table
+
+@item fuse
+Copy both planes of a two-plane format into and out of the work buffer in one
+dispatch each. Default is one dispatch per plane.
+@end table
+
+Where a plane's width is one sample (weak filter) or one or two samples (strong
+filter) past a multiple of @option{block}, @code{deblock} reads past the end of
+the row at the last vertical edge. This filter skips that edge, so the last few
+columns can differ from @code{deblock}.
 
 @subsection Examples
 @itemize
@@ -30181,6 +30243,9 @@ initialized.
 Deband 8-bit frames on the GPU with the defaults of @code{deband}:
 @example
 format=nv12,hwupload,deband_videotoolbox
+Deblock 8-bit frames before deinterlacing them on the GPU:
+@example
+format=nv12,hwupload,deblock_videotoolbox,bwdif_videotoolbox
 @end example
 @end itemize
 
@@ -30192,6 +30257,12 @@ Deband an 8-bit stream and keep the result at 10 bits, without grain:
 format=nv12,hwupload,debanditer_videotoolbox=grain=0:format=p010
 @end example
 @end itemize
+This filter supports @option{filter}, @option{block}, @option{alpha},
+@option{beta}, @option{gamma}, @option{delta}, @option{planes} and
+@option{algo} as @ref{commands}. A filter that was configured with nothing to
+filter (for example @code{alpha=0} or @code{planes=0}) passes frames through,
+and a command that would make it filter is refused. A refused command changes
+nothing.
 
 @section scale_vt
 
