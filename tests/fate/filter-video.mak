@@ -1341,7 +1341,9 @@ DITHER_VT_FILTERS = DITHER_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE TESTSRC
 
 dither_vt = $(1),scale,format=p010,hwupload,dither_videotoolbox=$(2),hwdownload,format=nv12,scale,format=yuv420p
 
-FATE_DITHER_VT := $(addprefix fate-filter-dither_videotoolbox-, blue-8bit fast ordered2 ordered2-joint depth4)
+# Every test is P010 in, so all of them need the CoreVideo 10-bit format.
+FATE_DITHER_VT := $(if $(HAVE_KCVPIXELFORMATTYPE_420YPCBCR10BIPLANARVIDEORANGE), \
+    $(addprefix fate-filter-dither_videotoolbox-, blue-8bit fast ordered2 ordered2-joint depth4))
 
 FATE_DITHER_VT-$(call FILTERFRAMECRC, $(DITHER_VT_FILTERS), FFMPEG) := $(FATE_DITHER_VT)
 

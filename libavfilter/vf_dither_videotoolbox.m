@@ -116,6 +116,7 @@ typedef struct DitherVTHead {
     int in_depth, out_depth;
     int64_t frame_count;
     int warned_range;
+    enum AVColorRange link_range; /* the frames context's, else the link's */
 
     AVBufferRef       *input_frames_ref;
     AVHWFramesContext *input_frames;
@@ -231,10 +232,9 @@ static void make_params(DitherVTHead *h, const AVFrame *in, struct mtlDitherPara
 {
     const AVComponentDescriptor *ic = &h->in_desc->comp[0];
     const AVComponentDescriptor *oc = &h->out_desc->comp[0];
-    /* The frame's range, else the frames context's. Unspecified is limited,
-     * as for every video codec. */
-    enum AVColorRange range = in->color_range != AVCOL_RANGE_UNSPECIFIED ? in->color_range :
-                              ((AVVTFramesContext *)h->input_frames->hwctx)->color_range;
+    /* The frame's range, else the one config_output settled on. Unspecified
+     * is limited, as for every video codec. */
+    enum AVColorRange range = in->color_range != AVCOL_RANGE_UNSPECIFIED ? in->color_range : h->link_range;
     *par = (struct mtlDitherParams) {
         .in_shift   = ic->shift,
         .in_depth   = h->in_depth,
@@ -368,8 +368,9 @@ static int do_filter_frame(AVFilterLink *inlink, AVFrame *in) API_AVAILABLE(maco
         av_frame_free(&out);
         return ret;
     }
-    // The pixel buffer's own format carries the new depth, so every attachment
-    // the input carries still describes the output.
+    // The pool hands out the same pixel buffer again, and propagation only adds
+    // keys, so an earlier frame's color tags would survive on an untagged one.
+    CVBufferRemoveAllAttachments((CVPixelBufferRef)out->data[3]);
     CVBufferPropagateAttachments((CVPixelBufferRef)in->data[3], (CVPixelBufferRef)out->data[3]);
     h->frame_count++;
     av_frame_free(&in);
@@ -617,6 +618,13 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.11), i
         s->dst_format[p] = plane_format(h->out_desc, p);
     }
 
+    // The output pool's pixel format (420v or 420f) and the scaled or shifted
+    // grid follow the range, so fall back to the negotiated one when the input
+    // frames context leaves it open.
+    h->link_range = ((AVVTFramesContext *)h->input_frames->hwctx)->color_range;
+    if (h->link_range == AVCOL_RANGE_UNSPECIFIED)
+        h->link_range = ctx->inputs[0]->color_range;
+
     h->in_depth  = h->in_desc->comp[0].depth;
     h->out_depth = h->depth ? h->depth : h->out_desc->comp[0].depth;
     if (h->out_depth > h->out_desc->comp[0].depth || h->out_depth > h->in_depth) {
@@ -626,8 +634,7 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.11), i
     }
 
     /* A frame whose own range says otherwise is still checked in filter_frame. */
-    if (h->out_depth < h->out_desc->comp[0].depth &&
-        ((AVVTFramesContext *)h->input_frames->hwctx)->color_range == AVCOL_RANGE_JPEG) {
+    if (h->out_depth < h->out_desc->comp[0].depth && h->link_range == AVCOL_RANGE_JPEG) {
         av_log(ctx, AV_LOG_ERROR, "A depth below the output format's needs limited range input\n");
         return AVERROR(EINVAL);
     }
@@ -666,8 +673,7 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.11), i
     out_frames->sw_format = out_fmt;
     out_frames->width     = ctx->inputs[0]->w;
     out_frames->height    = ctx->inputs[0]->h;
-    ((AVVTFramesContext *)out_frames->hwctx)->color_range =
-        ((AVVTFramesContext *)h->input_frames->hwctx)->color_range;
+    ((AVVTFramesContext *)out_frames->hwctx)->color_range = h->link_range;
 
     ret = ff_filter_init_hw_frames(ctx, outlink, 10);
     if (ret < 0)
