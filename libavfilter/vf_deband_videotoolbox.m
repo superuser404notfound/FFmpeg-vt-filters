@@ -281,6 +281,9 @@ fail:
     }
 
     // Same format in and out, so every attachment of the input still applies.
+    // The pool hands out the same pixel buffer again, and propagation only adds
+    // keys, so an earlier frame's color tags would survive on an untagged one.
+    CVBufferRemoveAllAttachments((CVPixelBufferRef)out->data[3]);
     CVBufferPropagateAttachments((CVPixelBufferRef)in->data[3], (CVPixelBufferRef)out->data[3]);
     av_frame_free(&in);
     return ff_filter_frame(outlink, out);
@@ -436,6 +439,8 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.11), i
     DebandVTContext *s = ctx->priv;
     DebandVTHead *h = &s->h;
     AVHWFramesContext *in_frames, *out_frames;
+    AVVTFramesContext *out_vt;
+    const AVVTFramesContext *in_vt;
     enum AVPixelFormat fmt;
     size_t table_size;
     int ret;
@@ -508,7 +513,13 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.11), i
     out_frames->sw_format = fmt;
     out_frames->width     = inlink->w;
     out_frames->height    = inlink->h;
-    ((AVVTFramesContext *)out_frames->hwctx)->color_range = ((AVVTFramesContext *)in_frames->hwctx)->color_range;
+    out_vt = out_frames->hwctx;
+    in_vt  = in_frames->hwctx;
+    // The range picks the pool's pixel format (420v or 420f), so fall back
+    // to the negotiated one when the input frames context leaves it open.
+    out_vt->color_range = in_vt->color_range;
+    if (out_vt->color_range == AVCOL_RANGE_UNSPECIFIED)
+        out_vt->color_range = inlink->color_range;
 
     ret = ff_filter_init_hw_frames(ctx, outlink, 10);
     if (ret < 0)
@@ -544,6 +555,10 @@ static int do_process_command(AVFilterContext *ctx, const char *cmd, const char 
 
     if (ret < 0)
         return ret;
+    // Before the graph is configured there is no format and no table yet;
+    // config_output builds both from the options.
+    if (!s->mtlTable)
+        return 0;
 
     // As vf_deband.c's process_command().
     if (h->coupling && (h->desc->log2_chroma_w || h->desc->log2_chroma_h)) {

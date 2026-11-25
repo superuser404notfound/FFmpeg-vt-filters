@@ -1249,7 +1249,9 @@ DEBAND_VT_FILTERS = DEBAND_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE TESTSRC
 
 deband_vt = format=$(3),scale,format=$(1),hwupload,deband_videotoolbox=$(2),hwdownload,format=$(1),scale,format=$(3)
 
-FATE_DEBAND_VT := $(addprefix fate-filter-deband_videotoolbox-, nv12-fixed p010-fixed nv24-coupling-fixed nv12-noblur-fixed nv12-range-saturated)
+FATE_DEBAND_VT := $(addprefix fate-filter-deband_videotoolbox-, nv12-fixed nv12-noblur-fixed nv12-range-saturated \
+    $(if $(HAVE_KCVPIXELFORMATTYPE_420YPCBCR10BIPLANARVIDEORANGE),p010-fixed) \
+    $(if $(HAVE_KCVPIXELFORMATTYPE_444YPCBCR8BIPLANARVIDEORANGE),nv24-coupling-fixed))
 
 FATE_DEBAND_VT-$(call FILTERFRAMECRC, $(DEBAND_VT_FILTERS), FFMPEG) := $(FATE_DEBAND_VT)
 
