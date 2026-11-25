@@ -11447,6 +11447,7 @@ Violent denoise using a block size of @code{16x16}:
 dctdnoiz=15:n=4
 @end example
 
+@anchor{deband}
 @section deband
 
 Remove banding artifacts from input video.
@@ -30114,6 +30115,65 @@ The filter accepts the options of @code{deband}: @option{1thr}, @option{2thr},
 @option{blur} and @option{coupling}, with the same short names. For a
 two-plane format, @option{2thr} applies to Cb and @option{3thr} to Cr.
 The timeline option @option{enable} is not supported.
+@section debanditer_videotoolbox
+
+Remove banding with libplacebo's debanding algorithm (@code{pl_shader_deband}),
+as a Metal compute kernel on VideoToolbox frames. The defaults are those of
+libplacebo; the @ref{libplacebo} filter's @code{deband_*} options default to
+older values (threshold 4.0, grain 6.0), and that filter also dithers its
+output, so its frames differ from this filter's.
+It is not a GPU version of the @ref{deband} filter: it runs several iterations
+with a growing radius and changes its sampling pattern every frame, and its
+output differs.
+
+Each sample is compared with the mean of four samples taken at a random angle
+and distance around it, and replaced by that mean when the two are close. The
+pattern changes every frame unless @option{temporal} is off.
+
+The filter accepts the following options:
+@table @option
+@item preset
+libplacebo render preset to take the deband settings from. @code{fast} and
+@code{default} do not deband (frames pass through, or are only converted to
+@option{format}); @code{high_quality} uses libplacebo's default deband
+parameters. Default is @code{high_quality}. Options set explicitly override the
+preset.
+
+@item iterations
+Debanding steps per sample, from 0 to 16. More than 4 rarely helps. 0 adds
+grain only. Default is 1.
+
+@item threshold
+Cut-off threshold, in libplacebo's units. Higher values deband more strongly
+and remove more detail. Default is 3.0.
+
+@item radius
+Initial sampling radius in samples of each plane. It grows with each
+iteration. Default is 16.0.
+
+@item grain
+Strength of the noise added after debanding. For PQ and HLG frames it is
+divided by the source peak relative to SDR white, as libplacebo does. Default is
+4.0; 0 adds none.
+
+@item temporal
+Change the sampling pattern every frame. Default is enabled.
+
+@item format
+Output pixel format. It must have the input's planes and chroma subsampling,
+for example @code{p010} for an @code{nv12} input. The average of four 8-bit
+samples is exact at 10 bits, so with no grain a @code{p010} output keeps all of
+the smoothing. Default is the input's format.
+
+@item fuse
+Process both planes of a two-plane format in one dispatch. Default is one
+dispatch per plane.
+@end table
+
+@option{iterations}, @option{threshold}, @option{radius} and @option{grain} also
+take -1, which means the preset's value; other negative values are refused. The
+filter has no runtime commands: the options are fixed when the filter is
+initialized.
 
 @subsection Examples
 @itemize
@@ -30126,6 +30186,12 @@ format=nv12,hwupload,deband_videotoolbox
 
 @subsection Commands
 This filter supports the same @ref{commands} as @code{deband}.
+
+Deband an 8-bit stream and keep the result at 10 bits, without grain:
+@example
+format=nv12,hwupload,debanditer_videotoolbox=grain=0:format=p010
+@end example
+@end itemize
 
 @section scale_vt
 

@@ -1268,6 +1268,33 @@ FATE_HW-yes += $(FATE_DEBAND_VT-yes)
 $(FATE_DEBAND_VT-yes): $(FFMPEG)
 
 fate-filter-deband_videotoolbox: $(FATE_DEBAND_VT-yes)
+# debanditer_videotoolbox tests, gated like the bwdif_videotoolbox ones. The
+# sampling positions come from GPU trigonometry, so a smoothed output has no
+# exact CPU reference. With threshold=0 the kernel still samples, averages and
+# compares on every iteration but keeps only averages equal to the sample, so
+# the output must be the input in the output format, and the reference CRCs
+# are those of the source. The tests cover a deeper output format, the fused
+# kernel, a p010 input and three planes.
+DEBANDITER_VT_FILTERS = DEBANDITER_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE TESTSRC2
+
+debanditer_vt = format=$(1),scale,format=$(2),hwupload,debanditer_videotoolbox=$(3),hwdownload,format=$(4),scale,format=$(5)
+
+FATE_DEBANDITER_VT := $(addprefix fate-filter-debanditer_videotoolbox-, nv12-to-p010-it4 nv12-fused-it2 p010-it1 yuv420p-it1)
+
+FATE_DEBANDITER_VT-$(call FILTERFRAMECRC, $(DEBANDITER_VT_FILTERS), FFMPEG) := $(FATE_DEBANDITER_VT)
+
+$(FATE_DEBANDITER_VT-yes): CMD = framecrc -init_hw_device videotoolbox=vt -filter_hw_device vt -lavfi "testsrc2=s=160x120:r=25:d=0.4,$(LAVFI)"
+
+fate-filter-debanditer_videotoolbox-nv12-to-p010-it4: LAVFI = $(call debanditer_vt,yuv420p,nv12,iterations=4:threshold=0:grain=0:format=p010,p010,yuv420p10)
+fate-filter-debanditer_videotoolbox-nv12-fused-it2:   LAVFI = $(call debanditer_vt,yuv420p,nv12,iterations=2:threshold=0:grain=0:fuse=1,nv12,yuv420p)
+fate-filter-debanditer_videotoolbox-p010-it1:         LAVFI = $(call debanditer_vt,yuv420p10,p010,iterations=1:threshold=0:grain=0,p010,yuv420p10)
+fate-filter-debanditer_videotoolbox-yuv420p-it1:      LAVFI = $(call debanditer_vt,yuv420p,yuv420p,iterations=1:threshold=0:grain=0,yuv420p,yuv420p)
+
+FATE_HW-yes += $(FATE_DEBANDITER_VT-yes)
+
+$(FATE_DEBANDITER_VT-yes): $(FFMPEG)
+
+fate-filter-debanditer_videotoolbox: $(FATE_DEBANDITER_VT-yes)
 
 fate-vfilter: $(FATE_FILTER-yes) $(FATE_FILTER_SAMPLES-yes) $(FATE_FILTER_VSYNTH-yes) $(FATE_LIBAVFILTER-yes)
 

@@ -14,6 +14,7 @@ version <next>:
 - VVC decoder supports 14- and 16-bit bitstreams
 - bwdif_videotoolbox filter
 - deband_videotoolbox filter
+- debanditer_videotoolbox filter
 
 version 9.1:
 - ASTC image encoding and decoding via libastcenc, with .astc and KTX 1.0 muxers and demuxers
