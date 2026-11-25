@@ -30141,6 +30141,16 @@ Inputs may be any planar VideoToolbox YUV format with at most two samples per
 texel and samples of up to 16 bits (@code{nv12}, @code{p010}, @code{yuv420p},
 @code{nv16}, @code{p210}, @code{nv24}, @code{p410}, @code{p216},
 @code{p416}). The output has the input's format.
+@section dither_videotoolbox
+
+Reduce VideoToolbox frames to a lower bit depth with Metal compute, using the
+dither of libplacebo, with the dither options of the @ref{libplacebo} filter.
+The default turns @code{p010} into @code{nv12}, @code{p210} into @code{nv16},
+@code{p410} into @code{nv24}, @code{p216} into @code{p210} and @code{p416} into
+@code{p410}.
+
+The kernel works on integer code values, so the output is exactly defined. A
+frame whose format and depth do not change passes through.
 
 The filter accepts the following options:
 @table @option
@@ -30238,6 +30248,68 @@ Where a plane's width is one sample (weak filter) or one or two samples (strong
 filter) past a multiple of @option{block}, @code{deblock} reads past the end of
 the row at the last vertical edge. This filter skips that edge, so the last few
 columns can differ from @code{deblock}.
+libplacebo render preset the dither options default to.
+@table @samp
+@item fast
+No dithering: each sample is rounded to the nearest code.
+@item default
+@itemx high_quality
+Blue noise, 64x64, not temporal. Default is @samp{default}.
+@end table
+
+@item dithering
+Dither method, as for @ref{libplacebo}. Options set explicitly override the
+preset.
+@table @samp
+@item auto
+From @option{preset}. Default.
+@item none
+Round to the nearest code.
+@item blue
+Blue noise.
+@item ordered
+Ordered (Bayer) matrix.
+@item ordered_fixed
+Ordered 16x16 matrix computed in the kernel.
+@item white
+White noise.
+@end table
+
+@item dither_lut_size
+Size of the @samp{blue} and @samp{ordered} matrices, as a power of two, from
+1 to 8. @samp{blue} needs 2 or more. 0, the default, means 6 (64x64). The
+@samp{blue} matrix is generated when the filter is configured: 64x64 once per
+process, larger sizes every time. On an Apple M1 Max that adds about half a
+second to the setup for 128x128 and 8 seconds for 256x256.
+
+@item dither_temporal
+Change the dither pattern from frame to frame, over a cycle of 8 frames.
+Default is disabled, as in libplacebo, which notes that it can flicker on some
+displays.
+
+@item format
+Output pixel format. It must have the planes of the input format. Default is
+the next lower depth of the input's layout, as listed above.
+
+@item depth
+Target depth in bits, for example 8 to carry 8-bit samples in a 10-bit format.
+0, the default, means the depth of the output format. A depth below the output
+format's needs limited range input. For 4 bits or less, libplacebo also corrects
+for gamma; this filter does not.
+
+@item planes
+How the planes are dispatched on the GPU. Both give the same output.
+@table @samp
+@item auto
+@itemx separate
+One dispatch per plane. Default.
+@item joint
+Both planes of a two-plane format in one dispatch.
+@end table
+@end table
+
+This filter has no runtime commands: the options are fixed when the filter is
+initialized.
 
 @subsection Examples
 @itemize
@@ -30265,6 +30337,18 @@ This filter supports @option{filter}, @option{block}, @option{alpha},
 filter (for example @code{alpha=0} or @code{planes=0}) passes frames through,
 and a command that would make it filter is refused. A refused command changes
 nothing.
+
+Dither 10-bit frames to 8 bits on the GPU:
+@example
+format=p010,hwupload,dither_videotoolbox
+@end example
+
+@item
+Round instead of dithering:
+@example
+format=p010,hwupload,dither_videotoolbox=preset=fast
+@end example
+@end itemize
 
 @section scale_vt
 

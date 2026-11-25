@@ -1327,6 +1327,37 @@ FATE_HW-yes += $(FATE_DEBLOCK_VT-yes)
 $(FATE_DEBLOCK_VT-yes): $(FFMPEG)
 
 fate-filter-deblock_videotoolbox: $(FATE_DEBLOCK_VT-yes)
+# dither_videotoolbox tests, gated like the bwdif_videotoolbox ones. P010 in,
+# NV12 out, converted back to yuv420p. Every reference is computed on the CPU:
+# - blue-8bit: 8-bit content carried in P010 must come back unchanged, whatever
+#   the dither, since no bias in [0, 1) crosses a step. The reference is the
+#   8-bit source.
+# - fast: no dither, round to nearest; the reference rounds with lutyuv.
+# - ordered2, ordered2-joint: the 2x2 ordered matrix [[0,2],[3,1]]; the
+#   reference applies it with geq, the second test through the joint kernel.
+# - depth4: no dither, 4-bit target carried in NV12; the reference rounds
+#   with lutyuv to a step of 64 codes of the 10-bit input.
+DITHER_VT_FILTERS = DITHER_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE TESTSRC2
+
+dither_vt = $(1),scale,format=p010,hwupload,dither_videotoolbox=$(2),hwdownload,format=nv12,scale,format=yuv420p
+
+FATE_DITHER_VT := $(addprefix fate-filter-dither_videotoolbox-, blue-8bit fast ordered2 ordered2-joint depth4)
+
+FATE_DITHER_VT-$(call FILTERFRAMECRC, $(DITHER_VT_FILTERS), FFMPEG) := $(FATE_DITHER_VT)
+
+$(FATE_DITHER_VT-yes): CMD = framecrc -init_hw_device videotoolbox=vt -filter_hw_device vt -lavfi "testsrc2=s=160x120:r=25:d=0.4,$(LAVFI)"
+
+fate-filter-dither_videotoolbox-blue-8bit:      LAVFI = format=yuv420p,scale,format=yuv420p10,scale,format=p010,hwupload,dither_videotoolbox=preset=default,hwdownload,format=nv12,scale,format=yuv420p
+fate-filter-dither_videotoolbox-fast:           LAVFI = $(call dither_vt,format=yuv420p10,preset=fast)
+fate-filter-dither_videotoolbox-ordered2:       LAVFI = $(call dither_vt,format=yuv420p10,dithering=ordered:dither_lut_size=1)
+fate-filter-dither_videotoolbox-ordered2-joint: LAVFI = $(call dither_vt,format=yuv420p10,dithering=ordered:dither_lut_size=1:planes=joint)
+fate-filter-dither_videotoolbox-depth4:         LAVFI = $(call dither_vt,format=yuv420p10,preset=fast:depth=4)
+
+FATE_HW-yes += $(FATE_DITHER_VT-yes)
+
+$(FATE_DITHER_VT-yes): $(FFMPEG)
+
+fate-filter-dither_videotoolbox: $(FATE_DITHER_VT-yes)
 
 fate-vfilter: $(FATE_FILTER-yes) $(FATE_FILTER_SAMPLES-yes) $(FATE_FILTER_VSYNTH-yes) $(FATE_LIBAVFILTER-yes)
 
