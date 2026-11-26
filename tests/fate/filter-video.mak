@@ -1360,6 +1360,40 @@ FATE_HW-yes += $(FATE_DITHER_VT-yes)
 $(FATE_DITHER_VT-yes): $(FFMPEG)
 
 fate-filter-dither_videotoolbox: $(FATE_DITHER_VT-yes)
+# chroma444_videotoolbox tests, gated like the bwdif_videotoolbox ones. Every
+# reference is computed on the CPU:
+# - nearest with center siting copies each chroma sample to the 2x2 block it
+#   covers, which is what scale with flags=neighbor does; nv12, p010 and
+#   three-plane yuv420p in, the last one written at 16 bits.
+# - flat-ewa: with constant chroma, ewa_lanczossharp (the polar kernel, with
+#   anti-ringing) must give the same constant back.
+# - nv12-nearest-odd: nearest at an odd luma size (159x119, chroma 80x60), where
+#   the last column and row of 2x2 blocks are cut; the reference is the
+#   160x120 CPU result cropped, since the crop keeps the same chroma samples.
+CHROMA444_VT_FILTERS = CHROMA444_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE TESTSRC2 LUTYUV
+
+chroma444_vt = format=$(1),scale,format=$(2),hwupload,chroma444_videotoolbox=$(3),hwdownload,format=$(4),scale,format=$(5)
+
+FATE_CHROMA444_VT := $(addprefix fate-filter-chroma444_videotoolbox-, nv12-nearest p010-nearest yuv420p-nearest-p416 nv12-flat-ewa)
+
+FATE_CHROMA444_VT-$(call FILTERFRAMECRC, $(CHROMA444_VT_FILTERS), FFMPEG) := $(FATE_CHROMA444_VT)
+FATE_CHROMA444_VT-$(call FILTERFRAMECRC, $(CHROMA444_VT_FILTERS) CROP, FFMPEG) += fate-filter-chroma444_videotoolbox-nv12-nearest-odd
+
+$(FATE_CHROMA444_VT-yes): CMD = framecrc -init_hw_device videotoolbox=vt -filter_hw_device vt -lavfi "$(SRC_VT),$(LAVFI)"
+$(FATE_CHROMA444_VT-yes): SRC_VT = testsrc2=s=160x120:r=25:d=0.4
+
+fate-filter-chroma444_videotoolbox-nv12-nearest:         LAVFI = $(call chroma444_vt,yuv420p,nv12,filter=nearest:chroma_loc=center,nv24,yuv444p)
+fate-filter-chroma444_videotoolbox-p010-nearest:         LAVFI = $(call chroma444_vt,yuv420p10,p010,filter=nearest:chroma_loc=center,p410,yuv444p10)
+fate-filter-chroma444_videotoolbox-yuv420p-nearest-p416: LAVFI = $(call chroma444_vt,yuv420p,yuv420p,filter=nearest:chroma_loc=center:format=p416,p416,yuv444p16)
+fate-filter-chroma444_videotoolbox-nv12-flat-ewa:        LAVFI = format=yuv420p,lutyuv=u=100:v=180,scale,format=nv12,hwupload,chroma444_videotoolbox=preset=high_quality,hwdownload,format=nv24,scale,format=yuv444p
+fate-filter-chroma444_videotoolbox-nv12-nearest-odd:     SRC_VT = testsrc2=s=160x120:r=25:d=0.4,crop=159:119:0:0:exact=1
+fate-filter-chroma444_videotoolbox-nv12-nearest-odd:     LAVFI = $(call chroma444_vt,yuv420p,nv12,filter=nearest:chroma_loc=center,nv24,yuv444p)
+
+FATE_HW-yes += $(FATE_CHROMA444_VT-yes)
+
+$(FATE_CHROMA444_VT-yes): $(FFMPEG)
+
+fate-filter-chroma444_videotoolbox: $(FATE_CHROMA444_VT-yes)
 
 fate-vfilter: $(FATE_FILTER-yes) $(FATE_FILTER_SAMPLES-yes) $(FATE_FILTER_VSYNTH-yes) $(FATE_LIBAVFILTER-yes)
 

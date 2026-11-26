@@ -30151,6 +30151,15 @@ The default turns @code{p010} into @code{nv12}, @code{p210} into @code{nv16},
 
 The kernel works on integer code values, so the output is exactly defined. A
 frame whose format and depth do not change passes through.
+@section chroma444_videotoolbox
+
+Upsample 4:2:0 chroma to 4:4:4 with libplacebo's chroma scalers, as a Metal
+compute kernel on VideoToolbox frames. Luma is copied; each chroma plane is
+scaled to the luma size with the chosen filter, at the frame's chroma siting.
+
+The input must be @code{nv12}, @code{p010} or @code{yuv420p}. The output is
+@code{nv24}, @code{p410} or @code{p416}, and is never shallower than the
+input: reducing the depth needs a dither, which is a separate step.
 
 The filter accepts the following options:
 @table @option
@@ -30308,6 +30317,42 @@ Both planes of a two-plane format in one dispatch.
 @end table
 @end table
 
+libplacebo render preset whose chroma scaler to use.
+@table @samp
+@item fast
+@samp{bilinear}.
+@item default
+@samp{lanczos}. Default.
+@item high_quality
+@samp{ewa_lanczossharp}.
+@end table
+
+@item filter
+Scaler by its libplacebo name, overriding @option{preset}: @samp{nearest},
+@samp{bilinear}, @samp{hermite}, @samp{catmull_rom}, @samp{mitchell},
+@samp{spline16}, @samp{spline36}, @samp{spline64}, @samp{lanczos},
+@samp{ewa_lanczos}, @samp{ewa_lanczossharp}, @samp{ewa_lanczos4sharpest}.
+
+@item antiring
+Anti-ringing strength, from 0 to 1, as libplacebo's
+@code{antiringing_strength}. A filter with its own strength
+(@samp{ewa_lanczos4sharpest}) keeps it. Default is 0.
+
+@item chroma_loc
+Chroma siting to filter with: @samp{auto}, @samp{left}, @samp{center},
+@samp{topleft}, @samp{top}, @samp{bottomleft} or @samp{bottom}. @samp{auto},
+the default, takes the frame's siting, and @samp{left} when the frame has none,
+as libplacebo does.
+
+@item format
+Output format: @samp{same} (@code{nv24} for 8-bit input, @code{p410} for
+10-bit), @samp{nv24}, @samp{p410} or @samp{p416}. @samp{p416} keeps the
+filter's precision for a later dither. Default is @samp{same}.
+@end table
+
+The output frames carry no chroma siting, and their pixel buffers drop the
+input's chroma location and subsampling attachments.
+
 This filter has no runtime commands: the options are fixed when the filter is
 initialized.
 
@@ -30347,6 +30392,9 @@ format=p010,hwupload,dither_videotoolbox
 Round instead of dithering:
 @example
 format=p010,hwupload,dither_videotoolbox=preset=fast
+Upsample 10-bit chroma with libplacebo's high quality scaler:
+@example
+format=p010,hwupload,chroma444_videotoolbox=preset=high_quality
 @end example
 @end itemize
 
