@@ -80,6 +80,7 @@ typedef struct ChromaVTHead {
     int planar;
     int in_depth, in_shift, in_bytes;
     int out_depth, out_shift, out_bytes;
+    enum AVColorRange link_range; /* the frames context's, else the link's */
 
     /* weights for the siting last seen */
     int cur_loc;
@@ -287,6 +288,9 @@ static int do_filter_frame(AVFilterLink *link, AVFrame *in) API_AVAILABLE(macos(
     if (ret < 0)
         goto fail;
 
+    // The pool hands out the same pixel buffer again, and propagation only adds
+    // keys, so an earlier frame's color tags would survive on an untagged one.
+    CVBufferRemoveAllAttachments(dst_buf);
     CVBufferPropagateAttachments((CVPixelBufferRef)in->data[3], dst_buf);
     // The output is 4:4:4: the input's chroma siting and subsampling no longer apply.
     CVBufferRemoveAttachment(dst_buf, kCVImageBufferChromaLocationTopFieldKey);
@@ -515,6 +519,19 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.12), i
         return AVERROR(EINVAL);
     }
 
+    // The output pool's pixel format (444v or 444f) follows the range, so fall
+    // back to the negotiated one when the input frames context leaves it open.
+    h->link_range = ((AVVTFramesContext *)in_frames->hwctx)->color_range;
+    if (h->link_range == AVCOL_RANGE_UNSPECIFIED)
+        h->link_range = inlink->color_range;
+
+    // CoreVideo has no full-range 16-bit 4:4:4 format, so the pool would fail
+    // on the first frame.
+    if (!av_map_videotoolbox_format_from_pixfmt2(h->out_fmt, h->link_range == AVCOL_RANGE_JPEG)) {
+        av_log(ctx, AV_LOG_ERROR, "Output %s has no full range CoreVideo format\n", odesc->name);
+        return AVERROR(EINVAL);
+    }
+
     s->tex_format[0] = plane_format(h->in_bytes, 1);
     s->tex_format[1] = plane_format(h->in_bytes, h->planar ? 1 : 2);
     s->tex_format[2] = plane_format(h->in_bytes, 1);
@@ -541,7 +558,7 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.12), i
     out_frames->sw_format = h->out_fmt;
     out_frames->width     = outlink->w;
     out_frames->height    = outlink->h;
-    ((AVVTFramesContext *)out_frames->hwctx)->color_range = ((AVVTFramesContext *)in_frames->hwctx)->color_range;
+    ((AVVTFramesContext *)out_frames->hwctx)->color_range = h->link_range;
 
     ret = ff_filter_init_hw_frames(ctx, outlink, 10);
     if (ret < 0)

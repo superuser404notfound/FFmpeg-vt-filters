@@ -30347,7 +30347,8 @@ as libplacebo does.
 @item format
 Output format: @samp{same} (@code{nv24} for 8-bit input, @code{p410} for
 10-bit), @samp{nv24}, @samp{p410} or @samp{p416}. @samp{p416} keeps the
-filter's precision for a later dither. Default is @samp{same}.
+filter's precision for a later dither. It needs limited range input, since
+CoreVideo has no full range 16-bit 4:4:4 format. Default is @samp{same}.
 @end table
 
 The output frames carry no chroma siting, and their pixel buffers drop the

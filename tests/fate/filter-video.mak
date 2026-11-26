@@ -1374,10 +1374,18 @@ CHROMA444_VT_FILTERS = CHROMA444_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE T
 
 chroma444_vt = format=$(1),scale,format=$(2),hwupload,chroma444_videotoolbox=$(3),hwdownload,format=$(4),scale,format=$(5)
 
-FATE_CHROMA444_VT := $(addprefix fate-filter-chroma444_videotoolbox-, nv12-nearest p010-nearest yuv420p-nearest-p416 nv12-flat-ewa)
+# Each test needs the CoreVideo 4:4:4 format it writes, and the P010 one also
+# the 4:2:0 10-bit format it reads.
+FATE_CHROMA444_VT := $(if $(HAVE_KCVPIXELFORMATTYPE_444YPCBCR8BIPLANARVIDEORANGE), \
+    $(addprefix fate-filter-chroma444_videotoolbox-, nv12-nearest nv12-flat-ewa))
+FATE_CHROMA444_VT += $(if $(HAVE_KCVPIXELFORMATTYPE_420YPCBCR10BIPLANARVIDEORANGE), \
+    $(if $(HAVE_KCVPIXELFORMATTYPE_444YPCBCR10BIPLANARVIDEORANGE), fate-filter-chroma444_videotoolbox-p010-nearest))
+FATE_CHROMA444_VT += $(if $(HAVE_KCVPIXELFORMATTYPE_444YPCBCR16BIPLANARVIDEORANGE), \
+    fate-filter-chroma444_videotoolbox-yuv420p-nearest-p416)
 
 FATE_CHROMA444_VT-$(call FILTERFRAMECRC, $(CHROMA444_VT_FILTERS), FFMPEG) := $(FATE_CHROMA444_VT)
-FATE_CHROMA444_VT-$(call FILTERFRAMECRC, $(CHROMA444_VT_FILTERS) CROP, FFMPEG) += fate-filter-chroma444_videotoolbox-nv12-nearest-odd
+FATE_CHROMA444_VT-$(call FILTERFRAMECRC, $(CHROMA444_VT_FILTERS) CROP, FFMPEG) += \
+    $(if $(HAVE_KCVPIXELFORMATTYPE_444YPCBCR8BIPLANARVIDEORANGE), fate-filter-chroma444_videotoolbox-nv12-nearest-odd)
 
 $(FATE_CHROMA444_VT-yes): CMD = framecrc -init_hw_device videotoolbox=vt -filter_hw_device vt -lavfi "$(SRC_VT),$(LAVFI)"
 $(FATE_CHROMA444_VT-yes): SRC_VT = testsrc2=s=160x120:r=25:d=0.4
