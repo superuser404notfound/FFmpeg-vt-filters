@@ -1308,7 +1308,8 @@ DEBLOCK_VT_FILTERS = DEBLOCK_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE SENDC
 deblock_vt = format=$(3),scale=20:15:flags=area,scale=160:120:flags=neighbor,format=$(1),hwupload,deblock_videotoolbox=$(2),hwdownload,format=$(1),scale,format=$(3)
 deblock_vt_cmd = format=$(2),scale=20:15:flags=area,scale=160:120:flags=neighbor,format=$(1),hwupload,sendcmd=f=$(TARGET_PATH)/tests/data/filtergraphs/deblock_videotoolbox-commands,deblock_videotoolbox,hwdownload,format=$(1),scale,format=$(2)
 
-FATE_DEBLOCK_VT := $(addprefix fate-filter-deblock_videotoolbox-, nv12-strong8 nv12-weak4 p010-strong4 p010-weak8 nv12-commands)
+FATE_DEBLOCK_VT := $(addprefix fate-filter-deblock_videotoolbox-, nv12-strong8 nv12-weak4 nv12-commands \
+    $(if $(HAVE_KCVPIXELFORMATTYPE_420YPCBCR10BIPLANARVIDEORANGE),p010-strong4 p010-weak8))
 
 FATE_DEBLOCK_VT-$(call FILTERFRAMECRC, $(DEBLOCK_VT_FILTERS), FFMPEG) := $(FATE_DEBLOCK_VT)
 

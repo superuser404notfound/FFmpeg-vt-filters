@@ -490,6 +490,9 @@ static int do_filter_frame(AVFilterLink *inlink, AVFrame *in) API_AVAILABLE(maco
     if (ret < 0)
         goto fail;
 
+    // The pool hands out the same pixel buffer again, and propagation only adds
+    // keys, so an earlier frame's color tags would survive on an untagged one.
+    CVBufferRemoveAllAttachments((CVPixelBufferRef)out->data[3]);
     CVBufferPropagateAttachments((CVPixelBufferRef)in->data[3], (CVPixelBufferRef)out->data[3]);
 
     for (int i = 0; i < 2 * MAX_PLANES; i++)
@@ -729,7 +732,11 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.12), i
     out_frames->sw_format = in_frames->sw_format;
     out_frames->width     = inlink->w;
     out_frames->height    = inlink->h;
+    // The range picks the pool's pixel format (420v or 420f), so fall back
+    // to the negotiated one when the input frames context leaves it open.
     ((AVVTFramesContext *)out_frames->hwctx)->color_range = ((AVVTFramesContext *)in_frames->hwctx)->color_range;
+    if (((AVVTFramesContext *)out_frames->hwctx)->color_range == AVCOL_RANGE_UNSPECIFIED)
+        ((AVVTFramesContext *)out_frames->hwctx)->color_range = inlink->color_range;
 
     ret = ff_filter_init_hw_frames(ctx, outlink, 10);
     if (ret < 0)
