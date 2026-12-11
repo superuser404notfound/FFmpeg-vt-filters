@@ -48,10 +48,12 @@
  *
  * Wavefront path (strong at block 4 or 5). A strip overlaps the next one, so
  * each edge depends on the one before it in the row, and on the block row
- * above. deblock_wave runs vf_deblock's own order as a wavefront: a tile
- * (block column i, block row j) depends only on tiles (i-1, j), (i, j-1) and
+ * above. The wavefront kernels run vf_deblock's own order: a tile (block
+ * column i, block row j) depends only on tiles (i-1, j), (i, j-1) and
  * (i+1, j-1), so every tile with the same i + 2j can run at once. One
- * threadgroup per plane component; correct at any block size, and slower.
+ * threadgroup per plane component. At block 4 and 5, deblock_wave_tiles does
+ * a whole tile per thread in registers, on a work buffer stored in wavefront
+ * order (below). deblock_wave works at any block size, and is slower.
  *
  * All arithmetic is on integer code values in int, with C's truncating
  * division, as in vf_deblock. Results are bit-identical to it.
@@ -81,11 +83,14 @@ using namespace metal;
 
 /* Function constant 0: the strong filter (vf_deblock's default) or the weak one. */
 constant bool STRONG [[function_constant(0)]];
+/* Function constant 1: the block size deblock_wave_tiles is built for, 4 or 5. */
+constant int BLOCK [[function_constant(1)]];
+/* Function constant 2: deblock_load and deblock_store use the wavefront order. */
+constant bool WAVE_ORDER [[function_constant(2)]];
 
 /* Samples an edge filter touches before the edge (L) and from it (L).
  * The edge sample is p[L]; the line is p[0] .. p[N - 1]. */
 constant int L = STRONG ? 3 : 2;
-constant int R = L - 1;
 constant int N = 2 * L;
 
 /* Must match struct mtlDeblockParams in vf_deblock_videotoolbox.m. */
@@ -175,14 +180,45 @@ static void vedge_segment(device ushort *plane, int W, int x, int y0, int n, con
     }
 }
 
-/* Vertical edges sit at every multiple of block from block on, as in
- * vf_deblock. nb_vedges stops before an edge whose last sample would lie past
- * the plane: vf_deblock reads past the row there (widths of k * block + 1, and
- * k * block + 2 for the strong filter), so that edge is skipped. */
-static bool in_strip(int x, int block, int nb_vedges)
+/* ---- Wavefront order ---- */
+
+/*
+ * The work buffer of the block 4 and 5 wavefront holds a plane component in
+ * wavefront order: the tiles of step t (i + 2j = t) one after another by j,
+ * each tile's block x block samples in raster order, partial tiles padded.
+ * A step then reads and writes a few runs of neighboring tiles instead of
+ * block rows of every tile. Wb and Hb are the plane's size in tiles.
+ */
+static int wave_first_row(int t, int Wb)
 {
-    const int k = (x + L) / block;
-    return k >= 1 && k <= nb_vedges && x <= k * block + R;
+    const int a = t - (Wb - 1);
+    return a <= 0 ? 0 : (a + 1) / 2;
+}
+
+static int wave_tiles(int t, int Wb, int Hb)
+{
+    return max(0, min(Hb - 1, t / 2) - wave_first_row(t, Wb) + 1);
+}
+
+/* Tiles of the steps before t: Wb for each block row that is complete by then,
+ * t - 2j for each one that has started. */
+static int wave_tiles_before(int t, int Wb, int Hb)
+{
+    const int full = t >= Wb ? min(Hb - 1, (t - Wb) / 2) : -1;
+    const int last = t >= 1 ? min(Hb - 1, (t - 1) / 2) : -1;
+    const int n = max(0, last - full);
+    return Wb * (full + 1) + n * t - (full + 1 + last) * n;
+}
+
+static uint work_index(constant deblockParams &P, uint2 pos)
+{
+    if (!WAVE_ORDER)
+        return pos.y * uint(P.width) + pos.x;
+    const int B = P.block, x = int(pos.x), y = int(pos.y);
+    const int Wb = (P.width + B - 1) / B, Hb = (P.height + B - 1) / B;
+    const int i = x / B, j = y / B, t = i + 2 * j;
+    const int tile = wave_tiles_before(t, Wb, Hb) + j - wave_first_row(t, Wb);
+    return uint(tile * B * B + (y - j * B) * B + x - i * B);
 }
 
 /* ---- Work buffer in and out ---- */
@@ -193,8 +229,9 @@ static void load_texel(texture2d<uint, access::read> src, device ushort *work,
     if (int(pos.x) >= P.width || int(pos.y) >= P.height)
         return;
     const uint4 v = src.read(pos);
+    const uint k = work_index(P, pos);
     for (int c = 0; c < P.ncomp; c++)
-        work[P.offset[c] + pos.y * uint(P.width) + pos.x] = ushort(v[c] >> P.shift);
+        work[P.offset[c] + k] = ushort(v[c] >> P.shift);
 }
 
 static void store_texel(device const ushort *work, texture2d<uint, access::write> dst,
@@ -202,9 +239,10 @@ static void store_texel(device const ushort *work, texture2d<uint, access::write
 {
     if (int(pos.x) >= P.width || int(pos.y) >= P.height)
         return;
+    const uint k = work_index(P, pos);
     uint4 v = 0;
     for (int c = 0; c < P.ncomp; c++)
-        v[c] = uint(work[P.offset[c] + pos.y * uint(P.width) + pos.x]) << P.shift;
+        v[c] = uint(work[P.offset[c] + k]) << P.shift;
     dst.write(v, pos);
 }
 
@@ -262,7 +300,7 @@ kernel void deblock_store_fused(device const ushort *work           [[buffer(0)]
 
 /*
  * One SIMD group per vertical edge and component (grid nb_vedges * simd width
- * by ncomp): the strip of columns x - L .. x + R, from the top of the plane to
+ * by ncomp): the strip of columns x - L .. x + L - 1, from the top of the plane to
  * the bottom, block row by block row, in vf_deblock's order. Per block row,
  * lanes 0 .. N - 1 filter the horizontal edge on one column each; then each
  * lane tests one row of the vertical edge, the lanes share the results through
@@ -322,18 +360,35 @@ kernel void deblock_strips(device ushort *work        [[buffer(0)]],
     }
 }
 
-/* Horizontal edges on the columns outside every strip: one thread per column,
- * edge and component (grid width x nb_hedges * ncomp). */
+/* The columns outside every strip, left to right: block - L of them before the
+ * first strip, block - N between two strips, and the rest after the last. Must
+ * match hcols_count() in vf_deblock_videotoolbox.m. Vertical edges sit at every
+ * multiple of block from block on, as in vf_deblock. nb_vedges stops before an
+ * edge whose last sample would lie past the plane: vf_deblock reads past the
+ * row there (widths of k * block + 1, and k * block + 2 for the strong filter),
+ * so that edge is skipped and its columns are counted here. */
+static int hcols_x(constant deblockParams &P, int n)
+{
+    const int B = P.block, lead = B - L, gap = B - N;
+    if (!P.nb_vedges || n < lead)
+        return n;
+    n -= lead;
+    if (n < (P.nb_vedges - 1) * gap)
+        return (n / gap + 1) * B + L + n % gap;
+    return P.nb_vedges * B + L + n - (P.nb_vedges - 1) * gap;
+}
+
+/* Horizontal edges on the columns outside every strip: one thread per such
+ * column, edge and component (grid columns x nb_hedges * ncomp). */
 kernel void deblock_hcols(device ushort *work        [[buffer(0)]],
                           constant deblockParams &P  [[buffer(1)]],
+                          constant int &cols         [[buffer(2)]],
                           uint2 pos [[thread_position_in_grid]])
 {
-    const int x = int(pos.x);
     const int j = int(pos.y) % P.nb_hedges + 1, c = int(pos.y) / P.nb_hedges;
-    if (x >= P.width || c >= P.ncomp || !((P.comp_mask >> c) & 1) ||
-        in_strip(x, P.block, P.nb_vedges))
+    if (int(pos.x) >= cols || c >= P.ncomp || !((P.comp_mask >> c) & 1))
         return;
-    hedge_column(work + P.offset[c], P.width, x, j * P.block, P);
+    hedge_column(work + P.offset[c], P.width, hcols_x(P, int(pos.x)), j * P.block, P);
 }
 
 /* ---- Wavefront path: vf_deblock's own order, for any block size ---- */
@@ -380,6 +435,130 @@ kernel void deblock_wave(device ushort *work            [[buffer(0)]],
             const int i = t - 2 * j;
             if (i >= 1 && i <= lane.nb_vedges)
                 vedge_segment(plane, W, i * B, j * B, min(B, H - j * B), P);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+}
+
+/*
+ * The wavefront at block 4 and 5 (BLOCK): one thread per tile, on a work buffer
+ * in wavefront order. A tile's horizontal edge touches the last L rows of the
+ * tile above, its vertical edge the last L columns of the tile to the left,
+ * and both touch the tile itself. The thread reads those three parts into a
+ * (BLOCK + L) square, runs the two edges there in vf_deblock's order and writes
+ * them back. The tiles of one step do not share samples, and the tile above
+ * and the one to the left were last written one and two steps before.
+ */
+kernel void deblock_wave_tiles(device ushort *work            [[buffer(0)]],
+                               constant deblockParams &P      [[buffer(1)]],
+                               constant deblockLane *lanes    [[buffer(2)]],
+                               uint lane_index [[threadgroup_position_in_grid]],
+                               uint tid        [[thread_index_in_threadgroup]],
+                               uint nthreads   [[threads_per_threadgroup]])
+{
+    const deblockLane lane = lanes[lane_index];
+    const int W = lane.width, H = lane.height, BB = BLOCK * BLOCK;
+    const int Wb = (W + BLOCK - 1) / BLOCK, Hb = (H + BLOCK - 1) / BLOCK;
+    const int tmax = (Wb - 1) + 2 * (Hb - 1);
+    device ushort *plane = work + lane.offset;
+
+    for (int t = 0; t <= tmax; t++) {
+        const int jlo = wave_first_row(t, Wb), tiles = wave_tiles(t, Wb, Hb);
+        // First tile of steps t, t - 1 (left neighbors) and t - 2 (upper ones).
+        device ushort *step0 = plane + wave_tiles_before(t, Wb, Hb) * BB;
+        device ushort *step1 = t >= 1 ? plane + wave_tiles_before(t - 1, Wb, Hb) * BB : plane;
+        device ushort *step2 = t >= 2 ? plane + wave_tiles_before(t - 2, Wb, Hb) * BB : plane;
+        const int jlo1 = t >= 1 ? wave_first_row(t - 1, Wb) : 0;
+        const int jlo2 = t >= 2 ? wave_first_row(t - 2, Wb) : 0;
+
+        for (int item = int(tid); item < tiles; item += int(nthreads)) {
+            const int j = jlo + item, i = t - 2 * j;
+            const bool hedge = j >= 1 && j <= lane.nb_hedges;
+            const bool vedge = i >= 1 && i <= lane.nb_vedges;
+            if (!hedge && !vedge)
+                continue;
+            device ushort *self = step0 + item * BB;
+            device ushort *up   = hedge ? step2 + (j - 1 - jlo2) * BB : self;
+            device ushort *left = vedge ? step1 + (j - jlo1) * BB : self;
+            // s[r][c] is sample (i * BLOCK - L + c, j * BLOCK - L + r). Its top-left
+            // L x L corner belongs to the tile up and to the left, which neither
+            // edge touches, so it is never read.
+            int s[8][8];
+            #pragma unroll
+            for (int r = 0; r < BLOCK; r++)
+                #pragma unroll
+                for (int c = 0; c < BLOCK; c++)
+                    s[L + r][L + c] = self[r * BLOCK + c];
+            if (hedge) {
+                #pragma unroll
+                for (int r = 0; r < L; r++)
+                    #pragma unroll
+                    for (int c = 0; c < BLOCK; c++)
+                        s[r][L + c] = up[(BLOCK - L + r) * BLOCK + c];
+            }
+            if (vedge) {
+                #pragma unroll
+                for (int r = 0; r < BLOCK; r++)
+                    #pragma unroll
+                    for (int c = 0; c < L; c++)
+                        s[L + r][c] = left[r * BLOCK + BLOCK - L + c];
+            }
+
+            if (hedge) {
+                const int cols = min(BLOCK, W - i * BLOCK);
+                #pragma unroll
+                for (int c = 0; c < BLOCK; c++) {
+                    int p[6];
+                    #pragma unroll
+                    for (int k = 0; k < N; k++)
+                        p[k] = s[k][L + c];
+                    if (c < cols && line_passes(p, P.ath, P.bth, P.gth, P.dth)) {
+                        filter_line(p, P.maxv);
+                        #pragma unroll
+                        for (int k = 0; k < N; k++)
+                            s[k][L + c] = p[k];
+                    }
+                }
+            }
+            if (vedge) {
+                // Down to the first row that fails (see the header).
+                const int rows = min(BLOCK, H - j * BLOCK);
+                bool go = true;
+                #pragma unroll
+                for (int r = 0; r < BLOCK; r++) {
+                    int p[6];
+                    #pragma unroll
+                    for (int k = 0; k < N; k++)
+                        p[k] = s[L + r][k];
+                    go = go && r < rows && line_passes(p, P.ath, P.bth, P.gth, P.dth);
+                    if (go) {
+                        filter_line(p, P.maxv);
+                        #pragma unroll
+                        for (int k = 0; k < N; k++)
+                            s[L + r][k] = p[k];
+                    }
+                }
+            }
+
+            #pragma unroll
+            for (int r = 0; r < BLOCK; r++)
+                #pragma unroll
+                for (int c = 0; c < BLOCK; c++)
+                    self[r * BLOCK + c] = ushort(s[L + r][L + c]);
+            if (hedge) {
+                #pragma unroll
+                for (int r = 0; r < L; r++)
+                    #pragma unroll
+                    for (int c = 0; c < BLOCK; c++)
+                        up[(BLOCK - L + r) * BLOCK + c] = ushort(s[r][L + c]);
+            }
+            if (vedge) {
+                #pragma unroll
+                for (int r = 0; r < BLOCK; r++)
+                    #pragma unroll
+                    for (int c = 0; c < L; c++)
+                        left[r * BLOCK + BLOCK - L + c] = ushort(s[L + r][c]);
+            }
         }
         threadgroup_barrier(mem_flags::mem_device);
     }

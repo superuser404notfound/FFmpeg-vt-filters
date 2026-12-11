@@ -78,6 +78,16 @@ enum Algo { ALGO_AUTO, ALGO_PARALLEL, ALGO_WAVEFRONT };
 #define MAX_PLANES 3
 #define MAX_LANES  3
 
+/* Work buffer orders: raster, or the wavefront order of deblock_wave_tiles. */
+enum Order { RASTER, WAVE_ORDER, NB_ORDERS };
+
+/* deblock_wave_tiles is built for these block sizes. In wavefront order a
+ * component takes whole tiles, up to block - 1 samples more in each direction
+ * than the plane, so every component gets that much room whatever the block. */
+#define TILES_MIN_BLOCK 4
+#define TILES_MAX_BLOCK 5
+#define WORK_PAD (TILES_MAX_BLOCK - 1)
+
 // Must match struct deblockParams in metal/vf_deblock_videotoolbox.metal.
 struct mtlDeblockParams {
     int32_t  width;
@@ -120,6 +130,7 @@ typedef struct DeblockVTHead {
     float r_alpha, r_beta, r_gamma, r_delta;
     int   r_planes;
     int   wavefront;
+    int   tiles;       // wavefront at block 4 or 5: deblock_wave_tiles, wavefront order
 
     AVBufferRef *device_ref;
     AVBufferRef *input_frames_ref;
@@ -130,6 +141,7 @@ typedef struct DeblockVTHead {
     int ath, bth, gth, dth, max;
 
     struct mtlDeblockParams params[MAX_PLANES];
+    int32_t hcols[MAX_PLANES];   // columns outside every strip
     struct mtlDeblockLane lanes[MAX_LANES];
     int nb_lanes;
     size_t work_samples;
@@ -142,14 +154,17 @@ typedef struct API_AVAILABLE(macos(10.12), ios(10.0)) DeblockVTContext {
     id<MTLLibrary> mtlLibrary;
     id<MTLCommandQueue> mtlQueue;
     id<MTLBuffer> mtlWork;
+    // [order]: raster, wavefront
+    id<MTLComputePipelineState> mtlLoad[NB_ORDERS];
+    id<MTLComputePipelineState> mtlStore[NB_ORDERS];
+    id<MTLComputePipelineState> mtlLoadFused[NB_ORDERS];
+    id<MTLComputePipelineState> mtlStoreFused[NB_ORDERS];
     // [filter]: weak, strong
-    id<MTLComputePipelineState> mtlLoad;
-    id<MTLComputePipelineState> mtlStore;
-    id<MTLComputePipelineState> mtlLoadFused;
-    id<MTLComputePipelineState> mtlStoreFused;
     id<MTLComputePipelineState> mtlStrips[NB_FILTER];
     id<MTLComputePipelineState> mtlHCols[NB_FILTER];
     id<MTLComputePipelineState> mtlWave[NB_FILTER];
+    // [filter][block - TILES_MIN_BLOCK]
+    id<MTLComputePipelineState> mtlWaveTiles[NB_FILTER][TILES_MAX_BLOCK - TILES_MIN_BLOCK + 1];
 
     CVMetalTextureCacheRef textureCache;
 
@@ -160,7 +175,9 @@ typedef struct API_AVAILABLE(macos(10.12), ios(10.0)) DeblockVTContext {
 // Using sizeof(DeblockVTContext) outside of an availability check will error
 // if we're targeting an older OS version, so we need to calculate the size ourselves
 // (we'll statically verify it's correct in deblock_videotoolbox_init behind a check)
-#define DEBLOCK_VT_CTX_SIZE (sizeof(DeblockVTHead) + sizeof(void*) * (9 + 3 * NB_FILTER) + \
+#define DEBLOCK_VT_CTX_SIZE (sizeof(DeblockVTHead) + \
+                             sizeof(void*) * (5 + 4 * NB_ORDERS + 3 * NB_FILTER + \
+                                              NB_FILTER * (TILES_MAX_BLOCK - TILES_MIN_BLOCK + 1)) + \
                              sizeof(NSUInteger) * MAX_PLANES)
 
 /* A plane as the kernels see it: its texel layout and which of vf_deblock's
@@ -268,6 +285,7 @@ static int resolve(AVFilterContext *ctx)
             return AVERROR(EINVAL);
         }
         h->wavefront = h->algo == ALGO_WAVEFRONT || (h->algo == ALGO_AUTO && overlap);
+        h->tiles = h->wavefront && block >= TILES_MIN_BLOCK && block <= TILES_MAX_BLOCK;
     }
 
     h->r_filter = filter;
@@ -280,7 +298,8 @@ static int resolve(AVFilterContext *ctx)
 
     av_log(ctx, AV_LOG_VERBOSE, "filter=%s block=%d alpha=%g beta=%g gamma=%g delta=%g planes=%d, %s\n",
            h->r_filter == STRONG ? "strong" : "weak", h->r_block, h->r_alpha, h->r_beta,
-           h->r_gamma, h->r_delta, h->r_planes, h->wavefront ? "wavefront" : "parallel");
+           h->r_gamma, h->r_delta, h->r_planes,
+           h->tiles ? "wavefront, a tile per thread" : h->wavefront ? "wavefront" : "parallel");
     return 0;
 }
 
@@ -291,6 +310,7 @@ static void setup_planes(AVFilterContext *ctx, int w, int hgt)
     const int depth = h->desc->comp[0].depth;
     const int B = h->r_block;
     const int R = h->r_filter == STRONG ? 2 : 1;
+    const int L = R + 1;
     size_t offset = 0;
     int any = 0;
 
@@ -324,13 +344,16 @@ static void setup_planes(AVFilterContext *ctx, int w, int hgt)
         p->ath = h->ath; p->bth = h->bth; p->gth = h->gth; p->dth = h->dth;
         p->maxv      = h->max;
         p->shift     = pl.shift;
+        // hcols_x() in the kernels lists these columns in order.
+        h->hcols[i]  = nv ? (B - L) + (nv - 1) * (B - 2 * L) + (pl.w - (nv * B + L)) : pl.w;
         for (int c = 0; c < pl.channels; c++) {
             p->offset[c] = offset;
             if ((h->r_planes >> pl.comp_index[c]) & 1) {
                 p->comp_mask |= 1 << c;
                 h->lanes[h->nb_lanes++] = (struct mtlDeblockLane){ offset, pl.w, pl.h, nh, nv };
             }
-            offset += (size_t)pl.w * pl.h;
+            // The same offsets in either order, so a command can change the block size.
+            offset += (size_t)(pl.w + WORK_PAD) * (pl.h + WORK_PAD);
         }
         if (p->comp_mask && pl.w % B && pl.w % B <= R)
             av_log(ctx, AV_LOG_VERBOSE, "Plane %d: width %d leaves %d column(s) after the last "
@@ -359,6 +382,7 @@ static void encode_frame(AVFilterContext *ctx, id<MTLComputeCommandEncoder> enco
     DeblockVTContext *s = ctx->priv;
     DeblockVTHead *h = &s->h;
     const int f = h->r_filter;
+    const int o = h->tiles ? WAVE_ORDER : RASTER;
     const struct mtlDeblockParams *p = h->params;
     const uint32_t sub[2] = { 1u << h->desc->log2_chroma_w, 1u << h->desc->log2_chroma_h };
 
@@ -371,13 +395,13 @@ static void encode_frame(AVFilterContext *ctx, id<MTLComputeCommandEncoder> enco
         [encoder setBytes:&p[0] length:sizeof(p[0]) atIndex:1];
         [encoder setBytes:&p[1] length:sizeof(p[1]) atIndex:2];
         [encoder setBytes:sub length:sizeof(sub) atIndex:3];
-        ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlLoadFused, encoder,
+        ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlLoadFused[o], encoder,
                                           p[1].width, p[1].height);
     } else {
         for (int i = 0; i < h->nb_planes; i++) {
             [encoder setTexture:src[i] atIndex:0];
             [encoder setBytes:&p[i] length:sizeof(p[i]) atIndex:1];
-            ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlLoad, encoder,
+            ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlLoad[o], encoder,
                                               p[i].width, p[i].height);
         }
     }
@@ -385,7 +409,8 @@ static void encode_frame(AVFilterContext *ctx, id<MTLComputeCommandEncoder> enco
     // The edges, in place.
     if (h->wavefront) {
         if (h->nb_lanes) {
-            id<MTLComputePipelineState> wave = s->mtlWave[f];
+            id<MTLComputePipelineState> wave = h->tiles ? s->mtlWaveTiles[f][h->r_block - TILES_MIN_BLOCK]
+                                                        : s->mtlWave[f];
             NSUInteger threads = FFMIN(wave.maxTotalThreadsPerThreadgroup, 1024);
             [encoder setComputePipelineState:wave];
             [encoder setBytes:&p[0] length:sizeof(p[0]) atIndex:1];
@@ -403,9 +428,11 @@ static void encode_frame(AVFilterContext *ctx, id<MTLComputeCommandEncoder> enco
                 ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlStrips[f], encoder,
                                                   p[i].nb_vedges * s->mtlStrips[f].threadExecutionWidth,
                                                   p[i].ncomp);
-            if (p[i].nb_hedges)
+            if (p[i].nb_hedges && h->hcols[i] > 0) {
+                [encoder setBytes:&h->hcols[i] length:sizeof(h->hcols[i]) atIndex:2];
                 ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlHCols[f], encoder,
-                                                  p[i].width, p[i].nb_hedges * p[i].ncomp);
+                                                  h->hcols[i], p[i].nb_hedges * p[i].ncomp);
+            }
         }
     }
 
@@ -416,13 +443,13 @@ static void encode_frame(AVFilterContext *ctx, id<MTLComputeCommandEncoder> enco
         [encoder setBytes:&p[0] length:sizeof(p[0]) atIndex:1];
         [encoder setBytes:&p[1] length:sizeof(p[1]) atIndex:2];
         [encoder setBytes:sub length:sizeof(sub) atIndex:3];
-        ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlStoreFused, encoder,
+        ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlStoreFused[o], encoder,
                                           p[1].width, p[1].height);
     } else {
         for (int i = 0; i < h->nb_planes; i++) {
             [encoder setTexture:dst[i] atIndex:0];
             [encoder setBytes:&p[i] length:sizeof(p[i]) atIndex:1];
-            ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlStore, encoder,
+            ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlStore[o], encoder,
                                               p[i].width, p[i].height);
         }
     }
@@ -527,14 +554,18 @@ static av_cold void do_uninit(AVFilterContext *ctx) API_AVAILABLE(macos(10.12), 
     av_buffer_unref(&s->h.device_ref);
     av_buffer_unref(&s->h.input_frames_ref);
 
-    ff_objc_release(&s->mtlLoad);
-    ff_objc_release(&s->mtlStore);
-    ff_objc_release(&s->mtlLoadFused);
-    ff_objc_release(&s->mtlStoreFused);
+    for (int o = 0; o < NB_ORDERS; o++) {
+        ff_objc_release(&s->mtlLoad[o]);
+        ff_objc_release(&s->mtlStore[o]);
+        ff_objc_release(&s->mtlLoadFused[o]);
+        ff_objc_release(&s->mtlStoreFused[o]);
+    }
     for (int f = 0; f < NB_FILTER; f++) {
         ff_objc_release(&s->mtlStrips[f]);
         ff_objc_release(&s->mtlHCols[f]);
         ff_objc_release(&s->mtlWave[f]);
+        for (int b = 0; b <= TILES_MAX_BLOCK - TILES_MIN_BLOCK; b++)
+            ff_objc_release(&s->mtlWaveTiles[f][b]);
     }
     ff_objc_release(&s->mtlWork);
     ff_objc_release(&s->mtlQueue);
@@ -554,7 +585,9 @@ static av_cold void deblock_videotoolbox_uninit(AVFilterContext *ctx)
     }
 }
 
-static id<MTLComputePipelineState> make_pipeline(AVFilterContext *ctx, NSString *name, int filter)
+/* Every pipeline sets all three function constants; a kernel reads the ones it uses. */
+static id<MTLComputePipelineState> make_pipeline(AVFilterContext *ctx, NSString *name, int filter,
+                                                 int block, int order)
     API_AVAILABLE(macos(10.12), ios(10.0))
 {
     DeblockVTContext *s = ctx->priv;
@@ -563,8 +596,12 @@ static id<MTLComputePipelineState> make_pipeline(AVFilterContext *ctx, NSString 
     id<MTLFunction> function;
     NSError *err = nil;
     bool strong = filter == STRONG;
+    bool wave_order = order == WAVE_ORDER;
+    int32_t blk = block;
 
     [values setConstantValue:&strong type:MTLDataTypeBool atIndex:0];
+    [values setConstantValue:&blk type:MTLDataTypeInt atIndex:1];
+    [values setConstantValue:&wave_order type:MTLDataTypeBool atIndex:2];
     function = [s->mtlLibrary newFunctionWithName:name constantValues:values error:&err];
     [values release];
     if (!function) {
@@ -611,19 +648,26 @@ static av_cold int do_init(AVFilterContext *ctx) API_AVAILABLE(macos(10.12), ios
         goto fail;
     }
 
-    s->mtlLoad       = make_pipeline(ctx, @"deblock_load", STRONG);
-    s->mtlStore      = make_pipeline(ctx, @"deblock_store", STRONG);
-    s->mtlLoadFused  = make_pipeline(ctx, @"deblock_load_fused", STRONG);
-    s->mtlStoreFused = make_pipeline(ctx, @"deblock_store_fused", STRONG);
-    if (!s->mtlLoad || !s->mtlStore || !s->mtlLoadFused || !s->mtlStoreFused)
-        goto fail;
-    // Both filters, so that a runtime command can switch between them.
+    for (int o = 0; o < NB_ORDERS; o++) {
+        s->mtlLoad[o]       = make_pipeline(ctx, @"deblock_load", STRONG, 0, o);
+        s->mtlStore[o]      = make_pipeline(ctx, @"deblock_store", STRONG, 0, o);
+        s->mtlLoadFused[o]  = make_pipeline(ctx, @"deblock_load_fused", STRONG, 0, o);
+        s->mtlStoreFused[o] = make_pipeline(ctx, @"deblock_store_fused", STRONG, 0, o);
+        if (!s->mtlLoad[o] || !s->mtlStore[o] || !s->mtlLoadFused[o] || !s->mtlStoreFused[o])
+            goto fail;
+    }
+    // Both filters and both tile sizes, so that a runtime command can switch between them.
     for (int f = 0; f < NB_FILTER; f++) {
-        s->mtlStrips[f] = make_pipeline(ctx, @"deblock_strips", f);
-        s->mtlHCols[f]  = make_pipeline(ctx, @"deblock_hcols", f);
-        s->mtlWave[f]   = make_pipeline(ctx, @"deblock_wave", f);
+        s->mtlStrips[f] = make_pipeline(ctx, @"deblock_strips", f, 0, RASTER);
+        s->mtlHCols[f]  = make_pipeline(ctx, @"deblock_hcols", f, 0, RASTER);
+        s->mtlWave[f]   = make_pipeline(ctx, @"deblock_wave", f, 0, RASTER);
         if (!s->mtlStrips[f] || !s->mtlHCols[f] || !s->mtlWave[f])
             goto fail;
+        for (int b = 0; b <= TILES_MAX_BLOCK - TILES_MIN_BLOCK; b++) {
+            s->mtlWaveTiles[f][b] = make_pipeline(ctx, @"deblock_wave_tiles", f, TILES_MIN_BLOCK + b, WAVE_ORDER);
+            if (!s->mtlWaveTiles[f][b])
+                goto fail;
+        }
     }
 
     s->mtlQueue = s->mtlDevice.newCommandQueue;

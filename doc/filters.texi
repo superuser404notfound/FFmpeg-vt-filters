@@ -30223,8 +30223,10 @@ One SIMD group per vertical edge. Applies to the weak filter at any block size
 and to the strong filter from block 6.
 @item wavefront
 @code{deblock}'s own order, one threadgroup per plane component. Needed by the
-strong filter at block 4 and 5, where neighboring edges share samples. 5 to 7
-times slower than @samp{parallel} with the same settings, on an M1 Max.
+strong filter at block 4 and 5, where neighboring edges share samples. At block
+4 and 5 each thread does a whole block, about 3.5 times slower than
+@samp{parallel} with the same settings on an M1 Max; at other block sizes 5 to
+7 times slower.
 @end table
 
 @item fuse
