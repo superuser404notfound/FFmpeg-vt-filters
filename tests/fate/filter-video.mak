@@ -1279,7 +1279,8 @@ DEBANDITER_VT_FILTERS = DEBANDITER_VIDEOTOOLBOX HWUPLOAD HWDOWNLOAD FORMAT SCALE
 
 debanditer_vt = format=$(1),scale,format=$(2),hwupload,debanditer_videotoolbox=$(3),hwdownload,format=$(4),scale,format=$(5)
 
-FATE_DEBANDITER_VT := $(addprefix fate-filter-debanditer_videotoolbox-, nv12-to-p010-it4 nv12-fused-it2 p010-it1 yuv420p-it1)
+FATE_DEBANDITER_VT := $(addprefix fate-filter-debanditer_videotoolbox-, nv12-fused-it2 yuv420p-it1 \
+    $(if $(HAVE_KCVPIXELFORMATTYPE_420YPCBCR10BIPLANARVIDEORANGE),nv12-to-p010-it4 p010-it1))
 
 FATE_DEBANDITER_VT-$(call FILTERFRAMECRC, $(DEBANDITER_VT_FILTERS), FFMPEG) := $(FATE_DEBANDITER_VT)
 

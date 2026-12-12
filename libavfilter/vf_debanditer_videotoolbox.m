@@ -365,6 +365,9 @@ static int do_filter_frame(AVFilterLink *inlink, AVFrame *in) API_AVAILABLE(maco
     if (ret < 0)
         goto fail;
 
+    // The pool hands out the same pixel buffer again, and propagation only adds
+    // keys, so an earlier frame's color tags would survive on an untagged one.
+    CVBufferRemoveAllAttachments((CVPixelBufferRef)out->data[3]);
     CVBufferPropagateAttachments((CVPixelBufferRef)in->data[3], (CVPixelBufferRef)out->data[3]);
     h->frame_index++;
 
@@ -574,11 +577,18 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.12), i
     AVHWFramesContext *in_frames = (AVHWFramesContext *)h->input_frames_ref->data;
     AVHWFramesContext *out_frames;
     enum AVPixelFormat out_fmt = h->out_fmt == AV_PIX_FMT_NONE ? in_frames->sw_format : h->out_fmt;
+    enum AVColorRange range = ((AVVTFramesContext *)in_frames->hwctx)->color_range;
     int ret;
+
+    // The range sets the code scale, the grain's neutral black, the output
+    // scale and the pool's pixel format (420v or 420f), so fall back to the
+    // negotiated one when the input frames context leaves it open.
+    if (range == AVCOL_RANGE_UNSPECIFIED)
+        range = inlink->color_range;
 
     h->in_desc  = av_pix_fmt_desc_get(in_frames->sw_format);
     h->out_desc = av_pix_fmt_desc_get(out_fmt);
-    h->full_range = ((AVVTFramesContext *)in_frames->hwctx)->color_range == AVCOL_RANGE_JPEG;
+    h->full_range = range == AVCOL_RANGE_JPEG;
 
     // Refuse what the kernel cannot run before an output pool is allocated, so the
     // graph fails at configuration instead of on every frame.
@@ -639,7 +649,7 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.12), i
     out_frames->sw_format = out_fmt;
     out_frames->width     = inlink->w;
     out_frames->height    = inlink->h;
-    ((AVVTFramesContext *)out_frames->hwctx)->color_range = ((AVVTFramesContext *)in_frames->hwctx)->color_range;
+    ((AVVTFramesContext *)out_frames->hwctx)->color_range = range;
 
     ret = ff_filter_init_hw_frames(ctx, outlink, 10);
     if (ret < 0)
