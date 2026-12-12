@@ -124,20 +124,20 @@ static inline V load(src_tex tex, uint2 pos, constant debandParams& p)
 }
 
 /*
- * libplacebo samples at pos + pt * (dx, dy) with a nearest-neighbour,
- * clamp-to-edge sampler; in texel units that is clamp(floor(x + 0.5 + dx),
- * 0, width - 1). Clamping the position to [0, width - 0.5] first and then
- * truncating gives the same texel for every finite position: below 0 both
- * give 0, from width - 1 up both give width - 1, and in between truncation
- * is floor. width - 0.5 is exact in a float for any texture size.
+ * One texel's samples as integers, for the average. libplacebo samples at
+ * pos + pt * (dx, dy) with a nearest-neighbour, clamp-to-edge sampler; in
+ * texel units that is clamp(floor(x + 0.5 + dx), 0, width - 1). Clamping the
+ * position to [0, width - 0.5] first and then truncating gives the same
+ * texel for every finite position: below 0 both give 0, from width - 1 up
+ * both give width - 1, and in between truncation is floor. width - 0.5 is
+ * exact in a float for any texture size.
  */
-template <typename V>
-static inline V fetch(src_tex tex, uint2 pos, float dx, float dy,
-                      constant debandParams& p)
+static inline uint2 fetch(src_tex tex, uint2 pos, float dx, float dy,
+                          constant debandParams& p)
 {
     float2 f = float2(pos) + 0.5f + float2(dx, dy);
     f = clamp(f, float2(0.0f), float2(p.width, p.height) - 0.5f);
-    return load<V>(tex, uint2(f), p);
+    return tex.read(uint2(f)).xy >> p.in_shift;
 }
 
 /* sh_prng(): pcg3d, the result made from the 24 high bits of each word. */
@@ -166,13 +166,14 @@ static inline void deband_texel(dst_tex dst, src_tex src, uint2 pos,
         float2 d = prng(state).xy * float2(float(i) * p.radius, 6.283185f);
         d = d.x * float2(fast::cos(d.y), fast::sin(d.y));
 
-        // Samples at quarter-turn intervals around the source sample.
-        V avg = V(0.0f);
-        avg += fetch<V>(src, pos, +d.x, +d.y, p);
-        avg += fetch<V>(src, pos, -d.x, +d.y, p);
-        avg += fetch<V>(src, pos, -d.x, -d.y, p);
-        avg += fetch<V>(src, pos, +d.x, -d.y, p);
-        avg *= 0.25f;
+        // Samples at quarter-turn intervals around the source sample,
+        // summed as integers (below 2^18, so the float is exact) and
+        // converted once.
+        uint2 sum = fetch(src, pos, +d.x, +d.y, p);
+        sum += fetch(src, pos, -d.x, +d.y, p);
+        sum += fetch(src, pos, -d.x, -d.y, p);
+        sum += fetch(src, pos, +d.x, -d.y, p);
+        V avg = lanes(float2(sum), V()) * 0.25f;
 
         V diff  = abs(res - avg);
         V bound = V(p.threshold / float(i));
