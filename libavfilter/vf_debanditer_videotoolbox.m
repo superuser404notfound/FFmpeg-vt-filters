@@ -116,7 +116,9 @@ typedef struct API_AVAILABLE(macos(10.12), ios(10.0)) DebandVTContext {
     id<MTLDevice> mtlDevice;
     id<MTLLibrary> mtlLibrary;
     id<MTLCommandQueue> mtlQueue;
-    id<MTLComputePipelineState> mtlPipeline;
+    // Per plane: one-channel and two-channel planes; both planes at once.
+    id<MTLComputePipelineState> mtlPipelineR;
+    id<MTLComputePipelineState> mtlPipelineRG;
     id<MTLComputePipelineState> mtlPipelineFused;
 
     CVMetalTextureCacheRef textureCache;
@@ -129,7 +131,7 @@ typedef struct API_AVAILABLE(macos(10.12), ios(10.0)) DebandVTContext {
 // Using sizeof(DebandVTContext) outside of an availability check will error
 // if we're targeting an older OS version, so we need to calculate the size ourselves
 // (we'll statically verify it's correct in debanditer_videotoolbox_init behind a check)
-#define DEBAND_VT_CTX_SIZE (sizeof(DebandVTHead) + sizeof(void*) * 6 + sizeof(NSUInteger) * 2 * MAX_PLANES)
+#define DEBAND_VT_CTX_SIZE (sizeof(DebandVTHead) + sizeof(void*) * 7 + sizeof(NSUInteger) * 2 * MAX_PLANES)
 
 // Must match struct debandParams in metal/vf_debanditer_videotoolbox.metal.
 struct mtlDebandParams {
@@ -287,10 +289,12 @@ static void encode_frame(AVFilterContext *ctx, id<MTLComputeCommandEncoder> enco
     }
 
     for (int i = 0; i < s->h.nb_planes; i++) {
+        id<MTLComputePipelineState> pipeline = s->h.pin[i].channels == 1 ? s->mtlPipelineR
+                                                                           : s->mtlPipelineRG;
         [encoder setTexture:textures[2 * i]     atIndex:0];
         [encoder setTexture:textures[2 * i + 1] atIndex:1];
         [encoder setBytes:&params[i] length:sizeof(params[i]) atIndex:0];
-        ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlPipeline, encoder,
+        ff_metal_compute_encoder_dispatch(s->mtlDevice, pipeline, encoder,
                                           params[i].width, params[i].height);
     }
 }
@@ -401,7 +405,8 @@ static av_cold void do_uninit(AVFilterContext *ctx) API_AVAILABLE(macos(10.12), 
     av_buffer_unref(&s->h.input_frames_ref);
 
     ff_objc_release(&s->mtlPipelineFused);
-    ff_objc_release(&s->mtlPipeline);
+    ff_objc_release(&s->mtlPipelineRG);
+    ff_objc_release(&s->mtlPipelineR);
     ff_objc_release(&s->mtlQueue);
     ff_objc_release(&s->mtlLibrary);
     ff_objc_release(&s->mtlDevice);
@@ -509,9 +514,10 @@ static av_cold int do_init(AVFilterContext *ctx) API_AVAILABLE(macos(10.12), ios
         goto fail;
     }
 
-    s->mtlPipeline = make_pipeline(ctx, @"deband");
+    s->mtlPipelineR = make_pipeline(ctx, @"deband_r");
+    s->mtlPipelineRG = make_pipeline(ctx, @"deband_rg");
     s->mtlPipelineFused = make_pipeline(ctx, @"deband_fused");
-    if (!s->mtlPipeline || !s->mtlPipelineFused)
+    if (!s->mtlPipelineR || !s->mtlPipelineRG || !s->mtlPipelineFused)
         goto fail;
 
     s->mtlQueue = s->mtlDevice.newCommandQueue;

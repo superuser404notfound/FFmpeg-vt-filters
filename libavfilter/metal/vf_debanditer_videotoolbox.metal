@@ -107,22 +107,33 @@ struct debandParams {
 typedef texture2d<uint, access::read>  src_tex;
 typedef texture2d<uint, access::write> dst_tex;
 
-/* One texel as integer samples; .y is 0 on a single-channel plane. */
-static inline float2 load(src_tex tex, uint2 pos, constant debandParams& p)
+/* The lanes of a plane: float for a one-channel plane (luma, or any plane of
+ * a three-plane format), float2 for a two-channel one (CbCr). With one lane
+ * the compiler drops the second lane's unpacking and arithmetic. */
+static inline float  lanes(float2 v, float)  { return v.x; }
+static inline float2 lanes(float2 v, float2) { return v; }
+
+static inline uint4 texel(float v, uint shift)  { return uint4(uint(v) << shift); }
+static inline uint4 texel(float2 v, uint shift) { return (uint2(v) << shift).xyyy; }
+
+/* One texel as integer samples. */
+template <typename V>
+static inline V load(src_tex tex, uint2 pos, constant debandParams& p)
 {
-    return float2(tex.read(pos).xy >> p.in_shift);
+    return lanes(float2(tex.read(pos).xy >> p.in_shift), V());
 }
 
 /* libplacebo samples at pos + pt * (dx, dy) with a nearest-neighbour,
  * clamp-to-edge sampler; in texel units that is floor(x + 0.5 + dx). */
-static inline float2 fetch(src_tex tex, uint2 pos, float dx, float dy,
-                           constant debandParams& p)
+template <typename V>
+static inline V fetch(src_tex tex, uint2 pos, float dx, float dy,
+                      constant debandParams& p)
 {
     float fx = float(pos.x) + 0.5f;
     float fy = float(pos.y) + 0.5f;
     int x = clamp(int(floor(fx + dx)), 0, int(p.width)  - 1);
     int y = clamp(int(floor(fy + dy)), 0, int(p.height) - 1);
-    return load(tex, uint2(x, y), p);
+    return load<V>(tex, uint2(x, y), p);
 }
 
 /* sh_prng(): pcg3d, the result made from the 24 high bits of each word. */
@@ -139,11 +150,12 @@ static inline float3 prng(thread uint3& s)
     return float3(s >> 8u) * (1.0f / 16777216.0f);
 }
 
+template <typename V>
 static inline void deband_texel(dst_tex dst, src_tex src, uint2 pos,
                                 constant debandParams& p)
 {
     uint3 state = uint3(pos.x, pos.y, p.frame);
-    float2 res = load(src, pos, p);
+    V res = load<V>(src, pos, p);
 
     for (int i = 1; i <= kIterations; i++) {
         // A random angle and distance. libplacebo prints 2 pi with %f.
@@ -151,44 +163,55 @@ static inline void deband_texel(dst_tex dst, src_tex src, uint2 pos,
         d = d.x * float2(fast::cos(d.y), fast::sin(d.y));
 
         // Samples at quarter-turn intervals around the source sample.
-        float2 avg = float2(0.0f);
-        avg += fetch(src, pos, +d.x, +d.y, p);
-        avg += fetch(src, pos, -d.x, +d.y, p);
-        avg += fetch(src, pos, -d.x, -d.y, p);
-        avg += fetch(src, pos, +d.x, -d.y, p);
+        V avg = V(0.0f);
+        avg += fetch<V>(src, pos, +d.x, +d.y, p);
+        avg += fetch<V>(src, pos, -d.x, +d.y, p);
+        avg += fetch<V>(src, pos, -d.x, -d.y, p);
+        avg += fetch<V>(src, pos, +d.x, -d.y, p);
         avg *= 0.25f;
 
-        float2 diff  = abs(res - avg);
-        float2 bound = float2(p.threshold / float(i));
+        V diff  = abs(res - avg);
+        V bound = V(p.threshold / float(i));
         res = select(avg, res, diff > bound);
     }
 
     if (kGrain) {
         // Less grain near the neutral value (black for luma, grey for chroma).
-        float2 strength = min(abs(res - p.neutral), float2(p.grain));
-        res += strength * (prng(state).xy - float2(0.5f));
+        V strength = min(abs(res - lanes(p.neutral, V())), V(p.grain));
+        res += strength * (lanes(prng(state).xy, V()) - V(0.5f));
     }
 
-    float2 out = clamp(rint(res * p.out_mul), float2(0.0f), float2(p.out_max));
-    dst.write((uint2(out) << p.out_shift).xyyy, pos);
+    V out = clamp(rint(res * p.out_mul), V(0.0f), V(p.out_max));
+    dst.write(texel(out, p.out_shift), pos);
 }
 
-/* One plane per dispatch. */
-kernel void deband(dst_tex dst [[texture(0)]],
-                   src_tex src [[texture(1)]],
-                   constant debandParams& p [[buffer(0)]],
-                   uint2 pos [[thread_position_in_grid]])
+/* One plane per dispatch: a one-channel plane. */
+kernel void deband_r(dst_tex dst [[texture(0)]],
+                     src_tex src [[texture(1)]],
+                     constant debandParams& p [[buffer(0)]],
+                     uint2 pos [[thread_position_in_grid]])
 {
     if (pos.x >= p.width || pos.y >= p.height)
         return;
-    deband_texel(dst, src, pos, p);
+    deband_texel<float>(dst, src, pos, p);
+}
+
+/* One plane per dispatch: a two-channel plane. */
+kernel void deband_rg(dst_tex dst [[texture(0)]],
+                      src_tex src [[texture(1)]],
+                      constant debandParams& p [[buffer(0)]],
+                      uint2 pos [[thread_position_in_grid]])
+{
+    if (pos.x >= p.width || pos.y >= p.height)
+        return;
+    deband_texel<float2>(dst, src, pos, p);
 }
 
 /*
  * Both planes of a two-plane frame (NV12, P010, NV16, ...) in one dispatch:
  * one thread per chroma texel, which also does the sub_x * sub_y luma samples
  * it covers. Each sample keeps its own plane coordinates as PRNG seed, so the
- * output equals that of two deband dispatches.
+ * output equals that of a deband_r and a deband_rg dispatch.
  */
 kernel void deband_fused(dst_tex dst0 [[texture(0)]],
                          src_tex src0 [[texture(1)]],
@@ -205,8 +228,8 @@ kernel void deband_fused(dst_tex dst0 [[texture(0)]],
         for (uint i = 0; i < p1.sub_x; i++) {
             uint2 lpos = uint2(pos.x * p1.sub_x + i, pos.y * p1.sub_y + j);
             if (lpos.x < p0.width && lpos.y < p0.height)
-                deband_texel(dst0, src0, lpos, p0);
+                deband_texel<float>(dst0, src0, lpos, p0);
         }
     }
-    deband_texel(dst1, src1, pos, p1);
+    deband_texel<float2>(dst1, src1, pos, p1);
 }
