@@ -135,10 +135,8 @@ typedef struct API_AVAILABLE(macos(10.12), ios(10.0)) DebandVTContext {
 struct mtlDebandParams {
     uint32_t width;
     uint32_t height;
-    float    in_scale;
     uint32_t in_shift;
-    float    out_scale;
-    float    out_shift;
+    uint32_t out_shift;
     float    out_mul;
     float    out_max;
     float    threshold;
@@ -170,11 +168,12 @@ static int plane_layout(const AVPixFmtDescriptor *desc, int plane, int w, int h,
     return AVERROR(EINVAL);
 }
 
+/* Integer textures: the kernel reads and writes container values as they are. */
 static MTLPixelFormat plane_format(const PlaneLayout *pl) API_AVAILABLE(macos(10.12), ios(10.0))
 {
     if (pl->pixel_size == 1)
-        return pl->channels == 1 ? MTLPixelFormatR8Unorm : MTLPixelFormatRG8Unorm;
-    return pl->channels == 1 ? MTLPixelFormatR16Unorm : MTLPixelFormatRG16Unorm;
+        return pl->channels == 1 ? MTLPixelFormatR8Uint : MTLPixelFormatRG8Uint;
+    return pl->channels == 1 ? MTLPixelFormatR16Uint : MTLPixelFormatRG16Uint;
 }
 
 /* What the kernel can read and write: planar, at most two samples per texel,
@@ -217,10 +216,8 @@ static void plane_params(DebandVTHead *s, const PlaneLayout *in, const PlaneLayo
     memset(p, 0, sizeof(*p));
     p->width      = in->w;
     p->height     = in->h;
-    p->in_scale   = in->pixel_size == 1 ? 0xFF : 0xFFFF;
     p->in_shift   = in->comp->shift;
-    p->out_scale  = out->pixel_size == 1 ? 0xFF : 0xFFFF;
-    p->out_shift  = 1 << out->comp->shift;
+    p->out_shift  = out->comp->shift;
     p->out_mul    = s->full_range ? (float)(((1 << bo) - 1) / (double)((1 << b) - 1))
                                   : (bo >= b ? (float)(1 << (bo - b)) : 1.0f / (1 << (b - bo)));
     p->out_max    = (1 << bo) - 1;

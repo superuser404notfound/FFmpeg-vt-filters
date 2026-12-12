@@ -17,10 +17,10 @@
  * Changes from the GLSL: ported to the Metal Shading Language; works on the
  * integer sample values of each plane (code values) instead of normalized
  * floats, with the threshold, grain and neutral values converted to code
- * units on the CPU; reads texels by integer coordinate with the clamp-to-edge,
- * nearest-neighbour rule libplacebo's sampler applies; can write a deeper
- * output format than its input; can do both planes of a two-plane frame in
- * one dispatch.
+ * units on the CPU; reads and writes the planes as integer textures; reads
+ * texels by integer coordinate with the clamp-to-edge, nearest-neighbour rule
+ * libplacebo's sampler applies; can write a deeper output format than its
+ * input; can do both planes of a two-plane frame in one dispatch.
  *
  * Per sample and iteration i (1-based), as in libplacebo:
  *   r      = prng(state)                         state = (x, y, frame)
@@ -71,10 +71,8 @@ constant bool kGrain      [[function_constant(1)]];
  * Per-plane parameters. Must match struct mtlDebandParams in
  * vf_debanditer_videotoolbox.m.
  *
- * in_scale / out_scale: the largest container value (255 or 65535), to read
- *                       and write unorm texels as integers.
  * in_shift:             how far the input sample sits above bit 0, in bits.
- * out_shift:            2^shift, how far the output sample sits above bit 0.
+ * out_shift:            how far the output sample sits above bit 0, in bits.
  * out_mul:              output code per input code (2^(out-in) for limited
  *                       range, (2^out-1)/(2^in-1) for full range).
  * out_max:              the largest output code.
@@ -88,10 +86,8 @@ constant bool kGrain      [[function_constant(1)]];
 struct debandParams {
     uint   width;
     uint   height;
-    float  in_scale;
     uint   in_shift;
-    float  out_scale;
-    float  out_shift;
+    uint   out_shift;
     float  out_mul;
     float  out_max;
     float  threshold;
@@ -105,16 +101,16 @@ struct debandParams {
     uint   pad1;
 };
 
-typedef texture2d<float, access::read>  src_tex;
-typedef texture2d<float, access::write> dst_tex;
+/* The planes are bound as R8Uint, RG8Uint, R16Uint or RG16Uint textures, so
+ * texels are read and written as container integers: no unorm conversion,
+ * and no rounding back to an integer. */
+typedef texture2d<uint, access::read>  src_tex;
+typedef texture2d<uint, access::write> dst_tex;
 
-/* One texel as integer samples; .y is 0 on a single-channel plane. The
- * container value is rounded to an integer and shifted down, so the sample
- * does not depend on the precision of a reciprocal. */
+/* One texel as integer samples; .y is 0 on a single-channel plane. */
 static inline float2 load(src_tex tex, uint2 pos, constant debandParams& p)
 {
-    float2 v = tex.read(pos).xy;
-    return float2(uint2(rint(v * p.in_scale)) >> p.in_shift);
+    return float2(tex.read(pos).xy >> p.in_shift);
 }
 
 /* libplacebo samples at pos + pt * (dx, dy) with a nearest-neighbour,
@@ -174,7 +170,7 @@ static inline void deband_texel(dst_tex dst, src_tex src, uint2 pos,
     }
 
     float2 out = clamp(rint(res * p.out_mul), float2(0.0f), float2(p.out_max));
-    dst.write((out * p.out_shift / p.out_scale).xyyy, pos);
+    dst.write((uint2(out) << p.out_shift).xyyy, pos);
 }
 
 /* One plane per dispatch. */
