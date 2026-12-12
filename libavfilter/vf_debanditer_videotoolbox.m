@@ -137,14 +137,12 @@ typedef struct API_AVAILABLE(macos(10.12), ios(10.0)) DebandVTContext {
 struct mtlDebandParams {
     uint32_t width;
     uint32_t height;
-    uint32_t in_shift;
     uint32_t out_shift;
     float    out_mul;
     float    out_max;
     float    threshold;
     float    radius;
     float    grain;
-    float    pad0;
     float    neutral[2];
     uint32_t sub_x;
     uint32_t sub_y;
@@ -218,7 +216,6 @@ static void plane_params(DebandVTHead *s, const PlaneLayout *in, const PlaneLayo
     memset(p, 0, sizeof(*p));
     p->width      = in->w;
     p->height     = in->h;
-    p->in_shift   = in->comp->shift;
     p->out_shift  = out->comp->shift;
     p->out_mul    = s->full_range ? (float)(((1 << bo) - 1) / (double)((1 << b) - 1))
                                   : (bo >= b ? (float)(1 << (bo - b)) : 1.0f / (1 << (b - bo)));
@@ -434,9 +431,11 @@ static id<MTLComputePipelineState> make_pipeline(AVFilterContext *ctx, NSString 
     NSError *err = nil;
     int iterations = s->h.r_iterations;
     bool grain = s->h.r_grain > 0.0f;
+    uint32_t shift = s->h.in_desc->comp[0].shift;
 
     [values setConstantValue:&iterations type:MTLDataTypeInt  atIndex:0];
     [values setConstantValue:&grain      type:MTLDataTypeBool atIndex:1];
+    [values setConstantValue:&shift      type:MTLDataTypeUInt atIndex:2];
     function = [s->mtlLibrary newFunctionWithName:name constantValues:values error:&err];
     [values release];
     if (!function) {
@@ -513,12 +512,6 @@ static av_cold int do_init(AVFilterContext *ctx) API_AVAILABLE(macos(10.12), ios
         av_log(ctx, AV_LOG_ERROR, "Failed to load Metal library: %s\n", err.description.UTF8String);
         goto fail;
     }
-
-    s->mtlPipelineR = make_pipeline(ctx, @"deband_r");
-    s->mtlPipelineRG = make_pipeline(ctx, @"deband_rg");
-    s->mtlPipelineFused = make_pipeline(ctx, @"deband_fused");
-    if (!s->mtlPipelineR || !s->mtlPipelineRG || !s->mtlPipelineFused)
-        goto fail;
 
     s->mtlQueue = s->mtlDevice.newCommandQueue;
     if (!s->mtlQueue) {
@@ -636,6 +629,17 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.12), i
         l->hw_frames_ctx = av_buffer_ref(h->input_frames_ref);
         return l->hw_frames_ctx ? 0 : AVERROR(ENOMEM);
     }
+
+    // The input's shift is a function constant, so the pipelines are built
+    // here, once the format is known.
+    ff_objc_release(&s->mtlPipelineFused);
+    ff_objc_release(&s->mtlPipelineRG);
+    ff_objc_release(&s->mtlPipelineR);
+    s->mtlPipelineR = make_pipeline(ctx, @"deband_r");
+    s->mtlPipelineRG = make_pipeline(ctx, @"deband_rg");
+    s->mtlPipelineFused = make_pipeline(ctx, @"deband_fused");
+    if (!s->mtlPipelineR || !s->mtlPipelineRG || !s->mtlPipelineFused)
+        return AVERROR_EXTERNAL;
 
     av_buffer_unref(&h->device_ref);
     h->device_ref = av_buffer_ref(in_frames->device_ref);

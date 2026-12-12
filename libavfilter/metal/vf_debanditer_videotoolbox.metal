@@ -63,15 +63,17 @@
 using namespace metal;
 
 /* Specialized when the pipeline is built, so the loop is unrolled and unused
- * paths are compiled out. */
+ * paths are compiled out. kShift is how far the input sample sits above bit
+ * 0 (6 for P010, else 0); as a constant, the shift of every gathered sample
+ * disappears where it is 0. */
 constant int  kIterations [[function_constant(0)]];
 constant bool kGrain      [[function_constant(1)]];
+constant uint kShift      [[function_constant(2)]];
 
 /*
  * Per-plane parameters. Must match struct mtlDebandParams in
  * vf_debanditer_videotoolbox.m.
  *
- * in_shift:             how far the input sample sits above bit 0, in bits.
  * out_shift:            how far the output sample sits above bit 0, in bits.
  * out_mul:              output code per input code (2^(out-in) for limited
  *                       range, (2^out-1)/(2^in-1) for full range).
@@ -86,14 +88,12 @@ constant bool kGrain      [[function_constant(1)]];
 struct debandParams {
     uint   width;
     uint   height;
-    uint   in_shift;
     uint   out_shift;
     float  out_mul;
     float  out_max;
     float  threshold;
     float  radius;
     float  grain;
-    float  pad0;
     float2 neutral;
     uint   sub_x;
     uint   sub_y;
@@ -118,9 +118,9 @@ static inline uint4 texel(float2 v, uint shift) { return (uint2(v) << shift).xyy
 
 /* One texel as integer samples. */
 template <typename V>
-static inline V load(src_tex tex, uint2 pos, constant debandParams& p)
+static inline V load(src_tex tex, uint2 pos)
 {
-    return lanes(float2(tex.read(pos).xy >> p.in_shift), V());
+    return lanes(float2(tex.read(pos).xy >> kShift), V());
 }
 
 /*
@@ -137,7 +137,7 @@ static inline uint2 fetch(src_tex tex, uint2 pos, float dx, float dy,
 {
     float2 f = float2(pos) + 0.5f + float2(dx, dy);
     f = clamp(f, float2(0.0f), float2(p.width, p.height) - 0.5f);
-    return tex.read(uint2(f)).xy >> p.in_shift;
+    return tex.read(uint2(f)).xy >> kShift;
 }
 
 /* sh_prng(): pcg3d, the result made from the 24 high bits of each word. */
@@ -159,7 +159,7 @@ static inline void deband_texel(dst_tex dst, src_tex src, uint2 pos,
                                 constant debandParams& p)
 {
     uint3 state = uint3(pos.x, pos.y, p.frame);
-    V res = load<V>(src, pos, p);
+    V res = load<V>(src, pos);
 
     for (int i = 1; i <= kIterations; i++) {
         // A random angle and distance. libplacebo prints 2 pi with %f.
