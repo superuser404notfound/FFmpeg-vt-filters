@@ -75,11 +75,15 @@ extern const unsigned int ff_vf_deband_videotoolbox_metallib_len;
 struct mtlDebandParams {
     uint32_t width;
     uint32_t height;
+    uint32_t cwidth;
+    uint32_t cheight;
     uint32_t table_width;
-    uint32_t shift;
-    uint32_t blur;
+    uint32_t mask;
     int32_t  thr[3];
 };
+
+/* The kernels, by layout and blur: mtlDeband[layout][blur]. */
+enum { LAYOUT_TWO_PLANES, LAYOUT_THREE_PLANES, LAYOUT_COUPLED, NB_LAYOUTS };
 
 /* Everything that is not an Objective-C or Metal type. The options come first,
  * with vf_deband.c's names, types, ranges and defaults. */
@@ -108,8 +112,7 @@ typedef struct API_AVAILABLE(macos(10.11), ios(8.3)) DebandVTContext {
     id<MTLDevice> mtlDevice;
     id<MTLLibrary> mtlLibrary;
     id<MTLCommandQueue> mtlQueue;
-    id<MTLComputePipelineState> mtlPlane;
-    id<MTLComputePipelineState> mtlCoupled;
+    id<MTLComputePipelineState> mtlDeband[NB_LAYOUTS][2];
     id<MTLBuffer> mtlTable; // short2 offsets over the luma size
 
     CVMetalTextureCacheRef textureCache;
@@ -121,7 +124,7 @@ typedef struct API_AVAILABLE(macos(10.11), ios(8.3)) DebandVTContext {
 // Using sizeof(DebandVTContext) outside of an availability check will error
 // if we're targeting an older OS version, so we need to calculate the size ourselves
 // (we'll statically verify it's correct in deband_videotoolbox_init behind a check)
-#define DEBAND_VT_CTX_SIZE (sizeof(DebandVTHead) + sizeof(void*) * 7 + sizeof(NSUInteger) * MAX_PLANES)
+#define DEBAND_VT_CTX_SIZE (sizeof(DebandVTHead) + sizeof(void*) * (5 + 2 * NB_LAYOUTS) + sizeof(NSUInteger) * MAX_PLANES)
 
 /* vf_deband.c's frand(), unchanged. */
 static float frand(int x, int y)
@@ -218,46 +221,32 @@ static int do_filter_frame(AVFilterLink *inlink, AVFrame *in) API_AVAILABLE(maco
     @autoreleasepool {
         id<MTLCommandBuffer> buffer = s->mtlQueue.commandBuffer;
         id<MTLComputeCommandEncoder> encoder = buffer.computeCommandEncoder;
-        struct mtlDebandParams params;
+        // One dispatch over the luma size does every plane (see the kernels).
+        // Coupling is only allowed on two-plane 4:4:4 (config_output).
+        const int layout = h->coupling ? LAYOUT_COUPLED :
+                           h->nb_planes == 3 ? LAYOUT_THREE_PLANES : LAYOUT_TWO_PLANES;
+        const int shift = h->desc->comp[0].shift;
+        const struct mtlDebandParams params = {
+            .width       = h->planewidth[0],
+            .height      = h->planeheight[0],
+            .cwidth      = h->planewidth[1],
+            .cheight     = h->planeheight[1],
+            .table_width = h->planewidth[0],
+            .mask        = ~((1u << shift) - 1),
+            .thr         = { h->thr[0] << shift, h->thr[1] << shift, h->thr[2] << shift },
+        };
 
         if (!buffer || !encoder) {
             av_log(ctx, AV_LOG_ERROR, "Failed to create Metal command buffer or encoder\n");
             ret = AVERROR_EXTERNAL;
         } else {
+            // Plane p: output at texture 2 * p, input at 2 * p + 1.
+            for (int i = 0; i < 2 * h->nb_planes; i++)
+                [encoder setTexture:CVMetalTextureGetTexture(textures[i]) atIndex:i];
             [encoder setBuffer:s->mtlTable offset:0 atIndex:0];
-            if (h->coupling) {
-                // Two-plane 4:4:4: luma, then CbCr; config_output allows nothing else.
-                params = (struct mtlDebandParams) {
-                    .width       = h->planewidth[0],
-                    .height      = h->planeheight[0],
-                    .table_width = h->planewidth[0],
-                    .shift       = h->desc->comp[0].shift,
-                    .blur        = h->blur,
-                    .thr         = { h->thr[0], h->thr[1], h->thr[2] },
-                };
-                for (int i = 0; i < 4; i++)
-                    [encoder setTexture:CVMetalTextureGetTexture(textures[i]) atIndex:i];
-                [encoder setBytes:&params length:sizeof(params) atIndex:1];
-                ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlCoupled, encoder,
-                                                  params.width, params.height);
-            } else {
-                for (int p = 0; p < h->nb_planes; p++) {
-                    const int c0 = h->comp_index[p][0], c1 = h->comp_index[p][1];
-                    params = (struct mtlDebandParams) {
-                        .width       = h->planewidth[p],
-                        .height      = h->planeheight[p],
-                        .table_width = h->planewidth[0],
-                        .shift       = h->desc->comp[c0].shift,
-                        .blur        = h->blur,
-                        .thr         = { h->thr[c0], c1 >= 0 ? h->thr[c1] : 0, 0 },
-                    };
-                    [encoder setTexture:CVMetalTextureGetTexture(textures[2 * p])     atIndex:0];
-                    [encoder setTexture:CVMetalTextureGetTexture(textures[2 * p + 1]) atIndex:1];
-                    [encoder setBytes:&params length:sizeof(params) atIndex:1];
-                    ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlPlane, encoder,
-                                                      params.width, params.height);
-                }
-            }
+            [encoder setBytes:&params length:sizeof(params) atIndex:1];
+            ff_metal_compute_encoder_dispatch(s->mtlDevice, s->mtlDeband[layout][!!h->blur], encoder,
+                                              params.width, params.height);
             [encoder endEncoding];
 
             [buffer commit];
@@ -304,8 +293,9 @@ static av_cold void do_uninit(AVFilterContext *ctx) API_AVAILABLE(macos(10.11), 
     av_buffer_unref(&s->h.input_frames_ref);
 
     ff_objc_release(&s->mtlTable);
-    ff_objc_release(&s->mtlCoupled);
-    ff_objc_release(&s->mtlPlane);
+    for (int i = 0; i < NB_LAYOUTS; i++)
+        for (int j = 0; j < 2; j++)
+            ff_objc_release(&s->mtlDeband[i][j]);
     ff_objc_release(&s->mtlQueue);
     ff_objc_release(&s->mtlLibrary);
     ff_objc_release(&s->mtlDevice);
@@ -373,10 +363,20 @@ static av_cold int do_init(AVFilterContext *ctx) API_AVAILABLE(macos(10.11), ios
         goto fail;
     }
 
-    s->mtlPlane   = make_pipeline(ctx, @"deband_plane");
-    s->mtlCoupled = make_pipeline(ctx, @"deband_coupled");
-    if (!s->mtlPlane || !s->mtlCoupled)
-        goto fail;
+    {
+        static NSString *const names[NB_LAYOUTS][2] = {
+            [LAYOUT_TWO_PLANES]   = { @"deband_noblur",         @"deband_blur" },
+            [LAYOUT_THREE_PLANES] = { @"deband_planar_noblur",  @"deband_planar_blur" },
+            [LAYOUT_COUPLED]      = { @"deband_coupled_noblur", @"deband_coupled_blur" },
+        };
+        for (int i = 0; i < NB_LAYOUTS; i++) {
+            for (int j = 0; j < 2; j++) {
+                s->mtlDeband[i][j] = make_pipeline(ctx, names[i][j]);
+                if (!s->mtlDeband[i][j])
+                    goto fail;
+            }
+        }
+    }
 
     s->mtlQueue = s->mtlDevice.newCommandQueue;
     if (!s->mtlQueue) {
