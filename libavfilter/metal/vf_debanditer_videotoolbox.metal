@@ -123,17 +123,21 @@ static inline V load(src_tex tex, uint2 pos, constant debandParams& p)
     return lanes(float2(tex.read(pos).xy >> p.in_shift), V());
 }
 
-/* libplacebo samples at pos + pt * (dx, dy) with a nearest-neighbour,
- * clamp-to-edge sampler; in texel units that is floor(x + 0.5 + dx). */
+/*
+ * libplacebo samples at pos + pt * (dx, dy) with a nearest-neighbour,
+ * clamp-to-edge sampler; in texel units that is clamp(floor(x + 0.5 + dx),
+ * 0, width - 1). Clamping the position to [0, width - 0.5] first and then
+ * truncating gives the same texel for every finite position: below 0 both
+ * give 0, from width - 1 up both give width - 1, and in between truncation
+ * is floor. width - 0.5 is exact in a float for any texture size.
+ */
 template <typename V>
 static inline V fetch(src_tex tex, uint2 pos, float dx, float dy,
                       constant debandParams& p)
 {
-    float fx = float(pos.x) + 0.5f;
-    float fy = float(pos.y) + 0.5f;
-    int x = clamp(int(floor(fx + dx)), 0, int(p.width)  - 1);
-    int y = clamp(int(floor(fy + dy)), 0, int(p.height) - 1);
-    return load<V>(tex, uint2(x, y), p);
+    float2 f = float2(pos) + 0.5f + float2(dx, dy);
+    f = clamp(f, float2(0.0f), float2(p.width, p.height) - 0.5f);
+    return load<V>(tex, uint2(f), p);
 }
 
 /* sh_prng(): pcg3d, the result made from the 24 high bits of each word. */
