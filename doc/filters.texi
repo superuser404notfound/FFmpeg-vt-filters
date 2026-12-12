@@ -30279,17 +30279,17 @@ Blue noise.
 @item ordered
 Ordered (Bayer) matrix.
 @item ordered_fixed
-Ordered 16x16 matrix computed in the kernel.
+libplacebo's fixed 16x16 ordered matrix.
 @item white
 White noise.
 @end table
 
 @item dither_lut_size
 Size of the @samp{blue} and @samp{ordered} matrices, as a power of two, from
-1 to 8. @samp{blue} needs 2 or more. 0, the default, means 6 (64x64). The
-@samp{blue} matrix is generated when the filter is configured: 64x64 once per
-process, larger sizes every time. On an Apple M1 Max that adds about half a
-second to the setup for 128x128 and 8 seconds for 256x256.
+1 to 8. @samp{blue} needs 2 or more. 0, the default, means 6 (64x64). A @samp{blue}
+matrix is generated once per process for each size, the first time a filter is
+configured with it. On an Apple M1 Max that takes about 3 ms for 64x64, 70 ms
+for 128x128 and 1.1 seconds for 256x256.
 
 @item dither_temporal
 Change the dither pattern from frame to frame, over a cycle of 8 frames.

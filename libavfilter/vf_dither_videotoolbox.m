@@ -67,7 +67,6 @@ enum { PRESET_FAST, PRESET_DEFAULT, PRESET_HIGH_QUALITY };
 
 enum { PLANES_AUTO = -1, PLANES_SEPARATE = 0, PLANES_JOINT = 1 };
 
-/* Must match the DITHER_* defines in metal/vf_dither_videotoolbox.metal. */
 enum DitherMethod {
     KERNEL_NONE = 0, KERNEL_BLUE_NOISE, KERNEL_ORDERED_LUT, KERNEL_ORDERED_FIXED, KERNEL_WHITE_NOISE,
 };
@@ -78,17 +77,19 @@ enum DitherMethod {
 /* Must match struct ditherParams in metal/vf_dither_videotoolbox.metal. */
 struct mtlDitherParams {
     uint32_t in_shift;
-    uint32_t in_depth;
-    uint32_t out_depth;
     uint32_t out_shift;
-    uint32_t full_range;
-    uint32_t method;
-    uint32_t lut_sizeb;
-    uint32_t bias_bits;
-    uint32_t phase;
+    uint32_t out_max;
     uint32_t frame;
-    uint32_t sub_x;
-    uint32_t sub_y;
+    uint32_t k;
+    uint32_t r_shift;
+    uint32_t b_shift;
+    uint32_t up_shift;
+    uint32_t in_depth;
+    uint32_t in_max;
+    uint32_t bias_bits;
+    uint32_t lut_mask;
+    uint32_t lut_xor[2];
+    uint32_t lut_shift[2];
 };
 
 /* Everything that is not an Objective-C or Metal type. */
@@ -112,6 +113,7 @@ typedef struct DitherVTHead {
     int passthrough;
     int joint;
     int nb_planes;
+    int two_channels[MAX_PLANES];
     const AVPixFmtDescriptor *in_desc, *out_desc;
     int in_depth, out_depth;
     int64_t frame_count;
@@ -128,8 +130,9 @@ typedef struct API_AVAILABLE(macos(10.11), ios(8.3)) DitherVTContext {
     id<MTLDevice> mtlDevice;
     id<MTLLibrary> mtlLibrary;
     id<MTLCommandQueue> mtlQueue;
-    id<MTLComputePipelineState> planePipeline;
-    id<MTLComputePipelineState> jointPipeline;
+    // [0]: one-channel planes, or both planes with planes=joint; [1]: two-channel
+    // planes. Limited range, then full range. Built in config_output.
+    id<MTLComputePipelineState> pipeline[2][2];
     id<MTLBuffer> lutBuffer; // the matrix as uint16 ranks
 
     CVMetalTextureCacheRef textureCache;
@@ -142,17 +145,30 @@ typedef struct API_AVAILABLE(macos(10.11), ios(8.3)) DitherVTContext {
 // Using sizeof(DitherVTContext) outside of an availability check will error
 // if we're targeting an older OS version, so we need to calculate the size ourselves
 // (we'll statically verify it's correct in dither_videotoolbox_init behind a check)
-#define DITHER_VT_CTX_SIZE (sizeof(DitherVTHead) + sizeof(void*) * 7 + sizeof(NSUInteger) * 2 * MAX_PLANES)
+#define DITHER_VT_CTX_SIZE (sizeof(DitherVTHead) + sizeof(void*) * 9 + sizeof(NSUInteger) * 2 * MAX_PLANES)
 
-/* The default blue noise matrix (64x64) is made once per process: generating
- * it takes milliseconds, and a player builds a graph per session. */
-static uint16_t default_blue_noise[64 * 64];
-static int default_blue_noise_ret;
-static AVOnce default_blue_noise_once = AV_ONCE_INIT;
+/* Blue noise matrices are made once per process for each size, when a filter
+ * first needs one: generating one takes about size^4 steps (on an M1 Max 3 ms
+ * for 64x64, 70 ms for 128x128, 1.1 s for 256x256), and a player builds a
+ * graph per session or channel. Sizes 2 to 8 one after another, 175 KB. */
+#define BLUE_NOISE_OFFSET(sizeb) (((1 << (2 * (sizeb))) - 16) / 3)
+static uint16_t blue_noise[BLUE_NOISE_OFFSET(FF_DITHER_MAX_SIZEB + 1)];
+static uint8_t blue_noise_made[FF_DITHER_MAX_SIZEB + 1];
+static AVMutex blue_noise_lock = AV_MUTEX_INITIALIZER;
 
-static void make_default_blue_noise(void)
+static int get_blue_noise(uint16_t *out, int sizeb)
 {
-    default_blue_noise_ret = ff_dither_blue_noise(default_blue_noise, 6);
+    uint16_t *m = blue_noise + BLUE_NOISE_OFFSET(sizeb);
+    int ret = 0;
+
+    av_assert0(sizeb >= 2 && sizeb <= FF_DITHER_MAX_SIZEB);
+    ff_mutex_lock(&blue_noise_lock);
+    if (!blue_noise_made[sizeb] && (ret = ff_dither_blue_noise(m, sizeb)) >= 0)
+        blue_noise_made[sizeb] = 1;
+    ff_mutex_unlock(&blue_noise_lock);
+    if (ret >= 0)
+        memcpy(out, m, sizeof(*m) << (2 * sizeb));
+    return ret;
 }
 
 /* The layout the output keeps, with the next lower depth VideoToolbox maps. */
@@ -228,27 +244,69 @@ static MTLPixelFormat plane_format(const AVPixFmtDescriptor *desc, int p) API_AV
     return channels == 1 ? MTLPixelFormatR16Uint : MTLPixelFormatRG16Uint;
 }
 
-static void make_params(DitherVTHead *h, const AVFrame *in, struct mtlDitherParams *par)
+/*
+ * libplacebo's temporal mode maps pos = fract((xy + 0.5) / size) through
+ * fract(rot * pos + 1), rot the column-major matrix
+ * {{cos r, -sin r}, {m sin r, m cos r}}, r = phase * pi / 2,
+ * m = phase < 4 ? 1 : -1. On matrix indices (x, y wrapped to the matrix,
+ * M = size - 1) that is one of the eight symmetries of the square:
+ *
+ *   phase  0       1         2             3         4         5             6         7
+ *   entry  (x, y)  (y, M-x)  (M-x, M-y)    (M-y, x)  (x, M-y)  (M-y, M-x)    (M-x, y)  (y, x)
+ *
+ * Per phase: whether the axes swap, and whether the matrix x and y are
+ * flipped (M - v is v ^ M).
+ */
+static const uint8_t temporal_symmetry[8][3] = {
+    { 0, 0, 0 }, { 1, 0, 1 }, { 0, 1, 1 }, { 1, 1, 0 },
+    { 0, 0, 1 }, { 1, 1, 1 }, { 0, 1, 0 }, { 1, 0, 0 },
+};
+
+/* The matrix size as log2: blue noise and ordered as configured, ordered_fixed
+ * 16x16, none a 1x1 matrix holding 1/2. White noise reads no matrix. */
+static int matrix_sizeb(const DitherVTHead *h)
+{
+    switch (h->method) {
+    case KERNEL_BLUE_NOISE:
+    case KERNEL_ORDERED_LUT:   return h->sizeb;
+    case KERNEL_ORDERED_FIXED: return 4;
+    default:                   return 0;
+    }
+}
+
+/* Returns 1 for full range. */
+static int make_params(DitherVTHead *h, const AVFrame *in, struct mtlDitherParams *par)
 {
     const AVComponentDescriptor *ic = &h->in_desc->comp[0];
     const AVComponentDescriptor *oc = &h->out_desc->comp[0];
+    const int sizeb = matrix_sizeb(h);
+    const uint32_t mask = (1u << sizeb) - 1;
+    const uint8_t *sym = temporal_symmetry[h->do_temporal ? h->frame_count % 8 : 0];
+    const uint32_t xor_x = sym[1] ? mask : 0, xor_y = sym[2] ? mask : 0;
+    const int k = h->in_depth - h->out_depth;
+    const int m = FFMAX(h->bias_bits, k);
     /* The frame's range, else the one config_output settled on. Unspecified
      * is limited, as for every video codec. */
     enum AVColorRange range = in->color_range != AVCOL_RANGE_UNSPECIFIED ? in->color_range : h->link_range;
+
     *par = (struct mtlDitherParams) {
         .in_shift   = ic->shift,
-        .in_depth   = h->in_depth,
-        .out_depth  = h->out_depth,
         .out_shift  = oc->shift + oc->depth - h->out_depth,
-        .full_range = range == AVCOL_RANGE_JPEG,
-        .method     = h->method,
-        .lut_sizeb  = h->method == KERNEL_ORDERED_FIXED ? 4 : h->sizeb,
-        .bias_bits  = h->bias_bits,
-        .phase      = h->do_temporal ? (uint32_t)(h->frame_count % 8) : 0,
+        .out_max    = (1u << h->out_depth) - 1,
         .frame      = h->do_temporal ? (uint32_t)h->frame_count : 0,
-        .sub_x      = h->in_desc->log2_chroma_w,
-        .sub_y      = h->in_desc->log2_chroma_h,
+        .k          = k,
+        .r_shift    = m - k,
+        .b_shift    = m - h->bias_bits,
+        .up_shift   = m,
+        .in_depth   = h->in_depth,
+        .in_max     = (1u << h->in_depth) - 1,
+        .bias_bits  = h->bias_bits,
+        .lut_mask   = mask,
+        /* the matrix x goes to the low bits of the index, the matrix y above it */
+        .lut_xor    = { sym[0] ? xor_y : xor_x, sym[0] ? xor_x : xor_y },
+        .lut_shift  = { sym[0] ? sizeb : 0,     sym[0] ? 0 : sizeb },
     };
+    return range == AVCOL_RANGE_JPEG;
 }
 
 /*
@@ -259,7 +317,7 @@ static void make_params(DitherVTHead *h, const AVFrame *in, struct mtlDitherPara
  */
 static int encode_dither(AVFilterContext *ctx, id<MTLComputeCommandEncoder> encoder,
                          CVPixelBufferRef src, CVPixelBufferRef dst,
-                         const struct mtlDitherParams *par,
+                         const struct mtlDitherParams *par, int full_range,
                          CVMetalTextureRef *tex, int *nb_tex) API_AVAILABLE(macos(10.11), ios(8.3))
 {
     DitherVTContext *s = ctx->priv;
@@ -270,7 +328,7 @@ static int encode_dither(AVFilterContext *ctx, id<MTLComputeCommandEncoder> enco
     [encoder setBytes:par length:sizeof(*par) atIndex:1];
 
     if (h->joint) {
-        id<MTLTexture> dst_c;
+        id<MTLTexture> dst_y;
         tex[0] = ff_metal_texture_from_pixbuf(ctx, s->textureCache, dst, 0, s->dst_format[0]);
         tex[1] = ff_metal_texture_from_pixbuf(ctx, s->textureCache, dst, 1, s->dst_format[1]);
         tex[2] = ff_metal_texture_from_pixbuf(ctx, s->textureCache, src, 0, s->src_format[0]);
@@ -281,8 +339,9 @@ static int encode_dither(AVFilterContext *ctx, id<MTLComputeCommandEncoder> enco
                 return AVERROR_EXTERNAL; /* the helper has logged it */
         for (int i = 0; i < 4; i++)
             [encoder setTexture:CVMetalTextureGetTexture(tex[i]) atIndex:i];
-        dst_c = CVMetalTextureGetTexture(tex[1]);
-        ff_metal_compute_encoder_dispatch(s->mtlDevice, s->jointPipeline, encoder, dst_c.width, dst_c.height);
+        dst_y = CVMetalTextureGetTexture(tex[0]);
+        ff_metal_compute_encoder_dispatch(s->mtlDevice, s->pipeline[0][full_range], encoder,
+                                          dst_y.width, dst_y.height);
         return 0;
     }
 
@@ -298,7 +357,8 @@ static int encode_dither(AVFilterContext *ctx, id<MTLComputeCommandEncoder> enco
         dt = CVMetalTextureGetTexture(t[0]);
         [encoder setTexture:dt atIndex:0];
         [encoder setTexture:CVMetalTextureGetTexture(t[1]) atIndex:1];
-        ff_metal_compute_encoder_dispatch(s->mtlDevice, s->planePipeline, encoder, dt.width, dt.height);
+        ff_metal_compute_encoder_dispatch(s->mtlDevice, s->pipeline[h->two_channels[p]][full_range],
+                                          encoder, dt.width, dt.height);
     }
     return 0;
 }
@@ -312,14 +372,14 @@ static int do_filter_frame(AVFilterLink *inlink, AVFrame *in) API_AVAILABLE(maco
     // Two textures per plane, or four for the joint kernel.
     CVMetalTextureRef tex[2 * MAX_PLANES] = { NULL };
     struct mtlDitherParams par;
-    int nb_tex = 0, ret = 0;
+    int nb_tex = 0, ret = 0, full_range;
     AVFrame *out;
 
     if (h->passthrough)
         return ff_filter_frame(outlink, in);
 
-    make_params(h, in, &par);
-    if (par.full_range && h->out_depth < h->out_desc->comp[0].depth) {
+    full_range = make_params(h, in, &par);
+    if (full_range && h->out_depth < h->out_desc->comp[0].depth) {
         if (!h->warned_range)
             av_log(ctx, AV_LOG_ERROR, "A depth below the output format's needs limited range input\n");
         h->warned_range = 1;
@@ -343,7 +403,7 @@ static int do_filter_frame(AVFilterLink *inlink, AVFrame *in) API_AVAILABLE(maco
             ret = AVERROR_EXTERNAL;
         } else {
             ret = encode_dither(ctx, encoder, (CVPixelBufferRef)in->data[3],
-                                (CVPixelBufferRef)out->data[3], &par, tex, &nb_tex);
+                                (CVPixelBufferRef)out->data[3], &par, full_range, tex, &nb_tex);
             [encoder endEncoding];
             if (ret >= 0) {
                 [buffer commit];
@@ -393,8 +453,9 @@ static av_cold void do_uninit(AVFilterContext *ctx) API_AVAILABLE(macos(10.11), 
     s->h.input_frames = NULL;
 
     ff_objc_release(&s->lutBuffer);
-    ff_objc_release(&s->jointPipeline);
-    ff_objc_release(&s->planePipeline);
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++)
+            ff_objc_release(&s->pipeline[i][j]);
     ff_objc_release(&s->mtlQueue);
     ff_objc_release(&s->mtlLibrary);
     ff_objc_release(&s->mtlDevice);
@@ -462,11 +523,6 @@ static av_cold int do_init(AVFilterContext *ctx) API_AVAILABLE(macos(10.11), ios
         goto fail;
     }
 
-    s->planePipeline = make_pipeline(ctx, @"dither_plane");
-    s->jointPipeline = make_pipeline(ctx, @"dither_joint");
-    if (!s->planePipeline || !s->jointPipeline)
-        goto fail;
-
     s->mtlQueue = s->mtlDevice.newCommandQueue;
     if (!s->mtlQueue) {
         av_log(ctx, AV_LOG_ERROR, "Failed to create Metal command queue!\n");
@@ -512,8 +568,8 @@ static av_cold int dither_videotoolbox_init(AVFilterContext *ctx)
         return AVERROR(EINVAL);
     }
     if (h->method == KERNEL_BLUE_NOISE && h->sizeb > 6)
-        av_log(ctx, AV_LOG_WARNING, "A blue noise matrix above 64x64 is generated at every configuration "
-               "(on an M1 Max about 0.5 s for 128x128 and 8 s for 256x256)\n");
+        av_log(ctx, AV_LOG_WARNING, "A blue noise matrix above 64x64 takes long to generate, once per process "
+               "(on an M1 Max about 70 ms for 128x128 and 1.1 s for 256x256)\n");
     h->do_temporal = h->temporal && h->method != KERNEL_NONE;
 
     if (@available(macOS 10.11, iOS 8.3, *)) {
@@ -530,37 +586,55 @@ static int make_lut(AVFilterContext *ctx) API_AVAILABLE(macos(10.11), ios(8.3))
 {
     DitherVTContext *s = ctx->priv;
     DitherVTHead *h = &s->h;
-    const int n = 1 << (2 * h->sizeb);
+    const int n = 1 << (2 * matrix_sizeb(h));
     uint16_t *data;
-    int ret = 0;
 
     // MTLResourceCPUCacheModeDefaultCache is 0, the same options as
     // MTLResourceStorageModeShared, without that constant's iOS 9 requirement.
+    // White noise binds a one-entry buffer it does not read.
     ff_objc_release(&s->lutBuffer);
-    if (h->method != KERNEL_BLUE_NOISE && h->method != KERNEL_ORDERED_LUT) {
-        /* The kernel binds a buffer either way. */
-        s->lutBuffer = [s->mtlDevice newBufferWithLength:sizeof(uint16_t)
-                                                 options:MTLResourceCPUCacheModeDefaultCache];
-        return s->lutBuffer ? 0 : AVERROR(ENOMEM);
-    }
-
     s->lutBuffer = [s->mtlDevice newBufferWithLength:n * sizeof(uint16_t)
                                              options:MTLResourceCPUCacheModeDefaultCache];
     if (!s->lutBuffer)
         return AVERROR(ENOMEM);
     data = s->lutBuffer.contents;
 
-    if (h->method == KERNEL_ORDERED_LUT) {
-        ff_dither_bayer(data, h->sizeb);
-    } else if (h->sizeb == 6) {
-        ff_thread_once(&default_blue_noise_once, make_default_blue_noise);
-        if (default_blue_noise_ret < 0)
-            return default_blue_noise_ret;
-        memcpy(data, default_blue_noise, sizeof(default_blue_noise));
-    } else {
-        ret = ff_dither_blue_noise(data, h->sizeb);
+    switch (h->method) {
+    case KERNEL_BLUE_NOISE:    return get_blue_noise(data, h->sizeb);
+    case KERNEL_ORDERED_LUT:   ff_dither_bayer(data, h->sizeb); break;
+    case KERNEL_ORDERED_FIXED: ff_dither_ordered_fixed(data);   break;
+    default:                   data[0] = 1;                     break; /* 1/2 with bias_bits 1 */
     }
-    return ret;
+    return 0;
+}
+
+/* The kernels this configuration runs, for limited and full range. */
+static int make_pipelines(AVFilterContext *ctx) API_AVAILABLE(macos(10.11), ios(8.3))
+{
+    // [plane1, plane2, joint][matrix, white noise][limited, full range]
+    NSString *const names[3][2][2] = {
+        { { @"dither_plane1_matrix", @"dither_plane1_matrix_full" },
+          { @"dither_plane1_white",  @"dither_plane1_white_full"  } },
+        { { @"dither_plane2_matrix", @"dither_plane2_matrix_full" },
+          { @"dither_plane2_white",  @"dither_plane2_white_full"  } },
+        { { @"dither_joint_matrix",  @"dither_joint_matrix_full"  },
+          { @"dither_joint_white",   @"dither_joint_white_full"   } },
+    };
+    DitherVTContext *s = ctx->priv;
+    DitherVTHead *h = &s->h;
+    const int white = h->method == KERNEL_WHITE_NOISE;
+
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < 2; j++) {
+            ff_objc_release(&s->pipeline[i][j]);
+            if (h->joint && i)
+                continue;
+            s->pipeline[i][j] = make_pipeline(ctx, names[h->joint ? 2 : i][white][j]);
+            if (!s->pipeline[i][j])
+                return AVERROR_EXTERNAL;
+        }
+    }
+    return 0;
 }
 
 static int config_input(AVFilterLink *inlink)
@@ -616,6 +690,8 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.11), i
     for (int p = 0; p < h->nb_planes; p++) {
         s->src_format[p] = plane_format(h->in_desc, p);
         s->dst_format[p] = plane_format(h->out_desc, p);
+        h->two_channels[p] = s->src_format[p] == MTLPixelFormatRG8Uint ||
+                             s->src_format[p] == MTLPixelFormatRG16Uint;
     }
 
     // The output pool's pixel format (420v or 420f) and the scaled or shifted
@@ -639,9 +715,9 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.11), i
         return AVERROR(EINVAL);
     }
 
-    /* auto is one plane per dispatch: on an M1 Max the joint kernel measured
-     * 3 to 8% slower (P010 to NV12, 1080p and 2160p, both in one command
-     * buffer). Joint stays an option to measure on other GPUs. */
+    /* auto is one plane per dispatch. Since the joint kernel works the bias
+     * out once for both planes, it measures 7 to 18% faster on an M1 Max (it
+     * was 3 to 8% slower); auto stays until Apple TV GPUs are measured. */
     h->joint = h->planes == PLANES_JOINT;
     if (h->joint && !is_semi_planar(h->in_desc)) {
         av_log(ctx, AV_LOG_ERROR, "planes=joint needs a two-plane format, not %s\n", h->in_desc->name);
@@ -659,7 +735,7 @@ static int do_config_output(AVFilterLink *outlink) API_AVAILABLE(macos(10.11), i
         return outl->hw_frames_ctx ? 0 : AVERROR(ENOMEM);
     }
 
-    if ((ret = make_lut(ctx)) < 0)
+    if ((ret = make_lut(ctx)) < 0 || (ret = make_pipelines(ctx)) < 0)
         return ret;
 
     outl->hw_frames_ctx = av_hwframe_ctx_alloc(h->input_frames->device_ref);

@@ -7,13 +7,18 @@
  * The blue noise generator is Wessel Dankers'. It comes from mpv, by way of
  * libplacebo (src/dither.c at commit cb1ad12c, LGPL-2.1-or-later), where it is
  * "taken from mpv, under the same license". The Bayer matrix follows
- * libplacebo's pl_generate_bayer_matrix (Niklas Haas).
+ * libplacebo's pl_generate_bayer_matrix (Niklas Haas), the fixed ordered
+ * matrix the bit math of PL_DITHER_ORDERED_FIXED in its
+ * src/shaders/dithering.c.
  *
  * Changes from libplacebo's src/dither.c: the matrices are written as integer
  * ranks (k) instead of floats (k / size^2); ties are broken with a fixed
  * linear congruential generator instead of rand(), so the matrix is the same
  * on every run and every platform with the same libm; the work arrays are
- * sized for the requested matrix, not the largest one.
+ * sized for the requested matrix, not the largest one; the kernel is added
+ * and the smallest total found in one pass, with the minimum kept per block,
+ * and placed points are pinned at the largest total instead of flagged. The
+ * choice at every step is the same, so the matrix is too.
  *
  * This file is part of FFmpeg.
  *
@@ -36,6 +41,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "libavutil/macros.h"
 #include "libavutil/error.h"
 #include "libavutil/mem.h"
 
@@ -47,16 +53,17 @@ typedef struct NoiseContext {
     unsigned sizeb, size, size2;
     unsigned gauss_radius;
     unsigned gauss_middle;
-    uint64_t *gauss;
+    uint64_t *gauss;    /* twice: the kernel, then the kernel again */
     index_t  *randomat;
-    uint8_t  *calcmat;
     uint64_t *gaussmat;
+    uint64_t *blockmin; /* the smallest total of a free point, per BLOCK points */
     index_t  *unimat;
     uint32_t  seed;
 } NoiseContext;
 
 #define WRAP_SIZE2(k, x) ((index_t)((index_t)(x) & ((k)->size2 - 1)))
 #define XY(k, x, y)      ((index_t)(((x) | ((y) << (k)->sizeb))))
+#define BLOCK(k)         FFMIN(64, (k)->size2)
 
 /* Replaces rand() in the original. Numerical Recipes' LCG, top bits. */
 static unsigned next_random(NoiseContext *k)
@@ -99,40 +106,48 @@ static void makegauss(NoiseContext *k)
     }
 }
 
-static void setbit(NoiseContext *k, index_t c)
+/*
+ * setbit() in the original: adds the kernel centred on c to every total. It
+ * also keeps the smallest total per block and returns the smallest of all,
+ * so getmin() only reads the blocks that have it. A placed point is pinned at
+ * UINT64_MAX by a saturating add; the whole kernel sums to less than that, so
+ * no free total gets there, and a placed point is never the smallest. (The
+ * original kept a flag per point; the totals of placed points are never read.)
+ */
+static uint64_t setbit(NoiseContext *k, index_t c)
 {
-    uint64_t *m, *me, *g, *ge;
+    const uint64_t *restrict g = k->gauss + WRAP_SIZE2(k, k->gauss_middle + k->size2 - c);
+    uint64_t *restrict m = k->gaussmat;
+    const index_t block = BLOCK(k);
+    uint64_t min = UINT64_MAX;
 
-    if (k->calcmat[c])
-        return;
-    k->calcmat[c] = 1;
-    m  = k->gaussmat;
-    me = k->gaussmat + k->size2;
-    g  = k->gauss + WRAP_SIZE2(k, k->gauss_middle + k->size2 - c);
-    ge = k->gauss + k->size2;
-    while (g < ge)
-        *m++ += *g++;
-    g = k->gauss;
-    while (m < me)
-        *m++ += *g++;
+    m[c] = UINT64_MAX;
+    for (index_t b = 0; b < k->size2; b += block) {
+        uint64_t bmin = UINT64_MAX;
+        for (index_t i = b; i < b + block; i++) {
+            const uint64_t t = m[i] + g[i];
+            m[i] = t < m[i] ? UINT64_MAX : t;
+            bmin = FFMIN(bmin, m[i]);
+        }
+        k->blockmin[b / block] = bmin;
+        min = FFMIN(min, bmin);
+    }
+    return min;
 }
 
-static index_t getmin(NoiseContext *k)
+/* The original's getmin(), given the smallest total: the free points that
+ * have it, in increasing order, and the same choice among them. */
+static index_t getmin(NoiseContext *k, uint64_t min)
 {
-    uint64_t min = UINT64_MAX;
+    const index_t block = BLOCK(k);
     index_t resnum = 0;
 
-    for (index_t c = 0; c < k->size2; c++) {
-        uint64_t total;
-        if (k->calcmat[c])
+    for (index_t b = 0; b < k->size2; b += block) {
+        if (k->blockmin[b / block] != min)
             continue;
-        total = k->gaussmat[c];
-        if (total <= min) {
-            if (total != min) {
-                min = total;
-                resnum = 0;
-            }
-            k->randomat[resnum++] = c;
+        for (index_t c = b; c < b + block; c++) {
+            if (k->gaussmat[c] == min)
+                k->randomat[resnum++] = c;
         }
     }
     if (resnum == 1)
@@ -145,6 +160,7 @@ static index_t getmin(NoiseContext *k)
 int ff_dither_blue_noise(uint16_t *out, int sizeb)
 {
     NoiseContext k = { 0 };
+    uint64_t min;
     int ret = 0;
 
     if (sizeb < 1 || sizeb > FF_DITHER_MAX_SIZEB)
@@ -154,20 +170,23 @@ int ff_dither_blue_noise(uint16_t *out, int sizeb)
     k.size  = 1u << sizeb;
     k.size2 = k.size * k.size;
     k.seed  = 1;
-    k.gauss    = av_malloc_array(k.size2, sizeof(*k.gauss));
+    k.gauss    = av_malloc_array(2 * k.size2, sizeof(*k.gauss));
     k.gaussmat = av_calloc(k.size2, sizeof(*k.gaussmat));
     k.randomat = av_malloc_array(k.size2, sizeof(*k.randomat));
-    k.calcmat  = av_calloc(k.size2, sizeof(*k.calcmat));
+    k.blockmin = av_calloc(k.size2 / BLOCK(&k), sizeof(*k.blockmin));
     k.unimat   = av_malloc_array(k.size2, sizeof(*k.unimat));
-    if (!k.gauss || !k.gaussmat || !k.randomat || !k.calcmat || !k.unimat) {
+    if (!k.gauss || !k.gaussmat || !k.randomat || !k.blockmin || !k.unimat) {
         ret = AVERROR(ENOMEM);
         goto end;
     }
 
     makegauss(&k);
+    /* The kernel twice, so setbit() reads it from any offset without a wrap. */
+    memcpy(k.gauss + k.size2, k.gauss, k.size2 * sizeof(*k.gauss));
+    min = 0; /* every total starts at 0, every point is free */
     for (index_t c = 0; c < k.size2; c++) {
-        index_t r = getmin(&k);
-        setbit(&k, r);
+        index_t r = getmin(&k, min);
+        min = setbit(&k, r);
         k.unimat[r] = c;
     }
     for (index_t y = 0; y < k.size; y++)
@@ -178,7 +197,7 @@ end:
     av_freep(&k.gauss);
     av_freep(&k.gaussmat);
     av_freep(&k.randomat);
-    av_freep(&k.calcmat);
+    av_freep(&k.blockmin);
     av_freep(&k.unimat);
     return ret;
 }
@@ -199,6 +218,24 @@ void ff_dither_bayer(uint16_t *out, int sizeb)
                 for (int i = 1; i < 4; i++)
                     out[pos + offsets[i]] = out[pos] + i * step;
             }
+        }
+    }
+}
+
+void ff_dither_ordered_fixed(uint16_t *out)
+{
+    for (uint32_t y = 0; y < 16; y++) {
+        for (uint32_t x = 0; x < 16; x++) {
+            /* libplacebo's GLSL, on the vector (x ^ y, y) */
+            uint32_t a = x ^ y, c = y, b;
+            a = (a | a << 2) & 0x33333333u;
+            a = (a | a << 1) & 0x55555555u;
+            c = (c | c << 2) & 0x33333333u;
+            c = (c | c << 1) & 0x55555555u;
+            b = a + (c << 1);
+            b = ((b * 0x0802u) & 0x22110u) | ((b * 0x8020u) & 0x88440u);
+            b = 0x10101u * b;
+            out[y * 16 + x] = (b >> 16) & 0xFFu;
         }
     }
 }
